@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,19 +15,22 @@ import (
 	"vivolinux/internal/vivo"
 )
 
-// One last explicitly authorized phone. Never use a display name as device
-// identity. Tokens are private state, never events, arguments or diagnostics.
+// One last explicitly authorized phone. Never use a name as device identity.
+// Tokens are private state, never events, arguments or diagnostics.
 type rememberedPhone struct {
-	Version    int    `json:"version"`
-	PCID       string `json:"pc_id"`
-	PhoneIP    string `json:"phone_ip"`
-	LocalIP    string `json:"local_ip"`
-	Token      string `json:"token"`
-	DeviceID   string `json:"device_id"`
-	BleID      string `json:"ble_id"`
-	FirstUse   bool   `json:"first_use"`
-	Pin        string `json:"pin"`
-	DeviceName string `json:"device_name"`
+	Version    int             `json:"version"`
+	PCID       string          `json:"pc_id"`
+	PhoneIP    string          `json:"phone_ip"`
+	LocalIP    string          `json:"local_ip"`
+	Token      string          `json:"token"`
+	DeviceID   string          `json:"device_id"`
+	BleID      string          `json:"ble_id"`
+	Region     vivo.Region     `json:"region"`
+	Direct     bool            `json:"wifi_direct"`
+	FirstUse   bool            `json:"first_use"`
+	Pin        string          `json:"pin"`
+	DeviceName string          `json:"device_name"`
+	Preconnect *preconnectPeer `json:"preconnect,omitempty"`
 }
 
 var errPairingRequired = errors.New("saved phone authorization is unavailable or changed; scan a fresh QR")
@@ -34,34 +38,20 @@ var errPairingRequired = errors.New("saved phone authorization is unavailable or
 func rememberedPath(dir string) string { return filepath.Join(dir, "remembered.json") }
 
 func (r rememberedPhone) valid() bool {
-	if r.Version != 1 || r.PCID == "" || len(r.PCID) > 512 || strings.ContainsAny(r.PCID, "\x00\r\n") {
+	if r.Preconnect != nil && !r.Preconnect.valid() {
 		return false
 	}
 	if len(r.DeviceName) > 256 || strings.ContainsAny(r.DeviceName, "\x00\r\n") {
 		return false
 	}
-	if (r.DeviceID == "" && r.BleID == "") ||
-		(len(r.DeviceID) > 512 || strings.ContainsAny(r.DeviceID, "\x00\r\n")) ||
-		(len(r.BleID) > 512 || strings.ContainsAny(r.BleID, "\x00\r\n")) {
-		return false
-	}
-	phone, err := privateAddress(r.PhoneIP)
-	if err != nil || !phone.Is4() {
-		return false
-	}
-	local, err := privateAddress(r.LocalIP)
-	if err != nil || !local.Is4() || phone == local {
-		return false
-	}
-	token, err := hex.DecodeString(r.Token)
-	if err != nil || len(token) != 32 {
-		return false
-	}
-	if r.FirstUse {
-		return r.Pin == ""
-	}
-	_, err = vivo.ParseCertificatePin(r.Pin)
-	return err == nil
+	_, regionErr := vivo.ParseRegion(string(r.Region))
+	ip, e1 := privateAddress(r.PhoneIP)
+	local, e2 := privateAddress(r.LocalIP)
+	token, e3 := hex.DecodeString(r.Token)
+	identity := func(value string) bool { return len(value) <= 512 && !strings.ContainsAny(value, "\x00\r\n") }
+	_, pinErr := vivo.ParseCertificatePin(r.Pin)
+	return r.Version == 1 && r.PCID != "" && e1 == nil && e2 == nil && ip.Is4() && local.Is4() && ip != local && e3 == nil && len(token) == 32 && regionErr == nil &&
+		identity(r.DeviceID) && identity(r.BleID) && (r.DeviceID != "" || r.BleID != "") && ((r.FirstUse && r.Pin == "") || (!r.FirstUse && pinErr == nil))
 }
 
 func readRemembered(dir string) (rememberedPhone, error) {
@@ -89,9 +79,6 @@ func readRemembered(dir string) (rememberedPhone, error) {
 func saveRemembered(dir string, r rememberedPhone) error {
 	if !r.valid() {
 		return errPairingRequired
-	}
-	if _, err := vivo.LoadIdentity(dir); err != nil {
-		return errors.New("cannot save phone authorization")
 	}
 	f, err := os.CreateTemp(dir, ".remembered-")
 	if err != nil {
@@ -133,10 +120,31 @@ func (r rememberedPhone) samePhone(s *vivo.Session) bool {
 }
 
 func rememberedSession(r rememberedPhone, s *vivo.Session) (netip.Addr, error) {
-	if !r.valid() || r.PCID != s.Identity.DeviceID {
+	if !r.valid() || r.PCID != s.Identity.DeviceID || r.Region != s.Region {
 		return netip.Addr{}, errPairingRequired
 	}
 	s.Token = r.Token
 	s.AutoConnect = true
 	return netip.ParseAddr(r.PhoneIP)
+}
+
+func rememberedLANAvailable(r rememberedPhone) bool {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	phone, _ := netip.ParseAddr(r.PhoneIP)
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || strings.HasPrefix(iface.Name, "p2p-") {
+			continue
+		}
+		addresses, _ := iface.Addrs()
+		for _, a := range addresses {
+			p, err := netip.ParsePrefix(a.String())
+			if err == nil && p.Addr().String() == r.LocalIP && p.Contains(phone) {
+				return true
+			}
+		}
+	}
+	return false
 }

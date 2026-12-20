@@ -6,7 +6,127 @@ import threading
 import unittest
 
 from gi.repository import GLib
-from .backend import Backend, Settings
+from .backend import Autostart, Backend, Settings
+
+
+class AutostartTests(unittest.TestCase):
+    def test_enable_disable_and_existing_desktop_setting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / 'VOkit with spaces'
+            executable.write_text('#!/bin/sh\n')
+            executable.chmod(0o755)
+            startup = Autostart(root / 'autostart', executable)
+            self.assertFalse(startup.enabled())
+            startup.set_enabled(True)
+            self.assertTrue(startup.enabled())
+            self.assertIn('Exec="' + str(executable) + '" --background', startup.path.read_text())
+            startup.path.write_text(startup.path.read_text() + 'Hidden=true\n')
+            self.assertFalse(startup.enabled())
+            startup.set_enabled(True)
+            self.assertTrue(startup.enabled())
+            startup.set_enabled(False)
+            self.assertFalse(startup.path.exists())
+
+    def test_existing_entry_is_migrated_without_losing_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / 'vokit'
+            executable.write_text('#!/bin/sh\n')
+            executable.chmod(0o755)
+            startup = Autostart(root, executable)
+            original = '[Desktop Entry]\nType=Application\nName=VOkit\nExec="' + str(executable) + '"\nX-VOkit-Managed=true\nX-GNOME-Autostart-Delay=3\n'
+            startup.path.write_text(original)
+            startup.migrate_background()
+            self.assertEqual(startup.path.read_text(), original.replace('"\nX-VOkit', '" --background\nX-VOkit'))
+            startup.migrate_background()
+            self.assertEqual(startup.path.read_text().count('--background'), 1)
+
+    def test_background_activation_keeps_window_hidden_until_opened(self):
+        from unittest.mock import Mock
+        from .app import OfficeApplication, _TestBackend, _TestSettings
+        app = OfficeApplication(_TestBackend(), _TestSettings(), testing=True)
+        window = Mock()
+        app._ensure_window = Mock(return_value=window)
+        app.update_tray = Mock()
+        app.start_in_background = True
+        app.do_activate()
+        window.present.assert_not_called()
+        app.do_activate()
+        window.present.assert_called_once()
+
+    def test_unmanaged_and_symlink_entries_are_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / 'vokit'
+            executable.write_text('#!/bin/sh\n')
+            executable.chmod(0o755)
+            startup = Autostart(root, executable)
+            startup.path.write_text('[Desktop Entry]\nName=Other\n')
+            for enabled in (True, False):
+                with self.assertRaises(OSError): startup.set_enabled(enabled)
+            self.assertIn('Name=Other', startup.path.read_text())
+            startup.path.unlink()
+            startup.path.symlink_to(executable)
+            with self.assertRaises(OSError): startup.set_enabled(True)
+            self.assertEqual(executable.read_text(), '#!/bin/sh\n')
+
+    def test_settings_switch_recovers_from_write_failure(self):
+        from unittest.mock import patch
+        from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / 'vokit'
+            executable.write_text('#!/bin/sh\n')
+            executable.chmod(0o755)
+            startup = Autostart(root / 'autostart', executable)
+            app = Adw.Application(application_id='org.vokit.AutostartTest')
+            app.backend, app.settings = _TestBackend(), _TestSettings()
+            app.register(None)
+            with patch('vivo_desktop.app.Autostart', return_value=startup):
+                window = OfficeWindow(app)
+            try:
+                window.autostart_switch.set_active(True)
+                self.assertTrue(startup.enabled())
+                with patch.object(startup, 'set_enabled', side_effect=OSError('test failure')):
+                    window.autostart_switch.set_active(False)
+                self.assertTrue(window.autostart_switch.get_active())
+                self.assertIn('test failure', window.autostart_switch.get_subtitle())
+                window.autostart_switch.set_active(False)
+                self.assertFalse(startup.enabled())
+            finally:
+                window.shutdown()
+                window.destroy()
+                app.backend.close()
+
+
+class DirectSetupTests(unittest.TestCase):
+    def test_button_tracks_install_and_uninstall(self):
+        from unittest.mock import Mock, patch
+        from types import SimpleNamespace
+        from .app import OfficeWindow
+        window = SimpleNamespace(direct_install_button=Mock(), direct_row=Mock())
+        for installed, expected in ((False, 'Install'), (True, 'Uninstall')):
+            with patch('pathlib.Path.exists', return_value=installed):
+                OfficeWindow._refresh_direct_setup(window)
+            window.direct_install_button.set_label.assert_called_with(expected)
+
+    def test_uninstall_runs_installer_and_refreshes_button(self):
+        from unittest.mock import Mock, patch
+        from types import SimpleNamespace
+        from .app import OfficeWindow
+        window = SimpleNamespace(direct_install_button=Mock(), direct_row=Mock(), _refresh_direct_setup=Mock())
+        process = Mock()
+        process.communicate_utf8_finish.return_value = (True, '', '')
+        process.get_successful.return_value = True
+        with patch('vivo_desktop.app.Gio.Subprocess.new', return_value=process) as start:
+            OfficeWindow._run_direct_installer(window, Path('/usr/lib/test'), None)
+        self.assertEqual(start.call_args.args[0][-1], 'uninstall')
+        self.assertFalse(window.direct_install_button.set_sensitive.call_args.args[0])
+        callback = process.communicate_utf8_async.call_args.args[2]
+        callback(process, object())
+        window.direct_install_button.set_sensitive.assert_called_with(True)
+        window._refresh_direct_setup.assert_called_once_with('Wi-Fi Direct setup was removed.')
 
 
 class BackendTests(unittest.TestCase):
@@ -85,116 +205,40 @@ class BackendTests(unittest.TestCase):
     def test_pair_events_and_receive_folder_survive_spaces(self):
         backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"control_connected","count":len(sys.argv)}),flush=True)\n'))
         events = []
+        value, error = self.wait(lambda done: backend.pair("192.168.1.12", True, str(self.root / "Receive files"), False, False, events.append, lambda code: done({"exit":code},None)))
+        self.assertIsNone(error)
+        self.assertEqual(value["exit"], 0)
+        self.assertEqual(events[0]["stage"], "control_connected")
+        backend.close()
+
+    def test_direct_pair_passes_mode_without_starting_another_helper(self):
+        backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"arguments","args":sys.argv[1:]}),flush=True)\n'))
+        events = []
         try:
-            value, error = self.wait(lambda done: backend.pair("192.168.1.12", True, str(self.root / "Receive files"), False, False, events.append, lambda code: done({"exit":code},None)))
+            value, error = self.wait(lambda done: backend.pair("", True, str(self.root), False, False,
+                events.append, lambda code: done({"exit":code}, None), wifi_direct=True, region="china"))
             self.assertIsNone(error)
             self.assertEqual(value["exit"], 0)
-            self.assertEqual(events[0]["stage"], "control_connected")
+            self.assertIn("--wifi-direct", events[0]["args"])
+            self.assertNotIn("--local-ip", events[0]["args"])
+            args = events[0]["args"]
+            self.assertEqual(args[args.index("--region") + 1], "china")
         finally:
             backend.close()
 
-    def test_pair_passes_remember_and_resume_flags(self):
-        backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"arguments","resume":"--resume" in sys.argv,"remember":"--remember" in sys.argv}),flush=True)\n'))
-        events = []
-        try:
-            value, error = self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit":code},None), resume=True))
-            self.assertIsNone(error)
-            self.assertEqual(events[0]["stage"], "arguments")
-            self.assertTrue(events[0]["resume"])
-            self.assertFalse(events[0]["remember"])
-            self.assertEqual(value["exit"], 0)
-            events.clear()
-            value, error = self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit":code},None), remember=False))
-            self.assertIsNone(error)
-            self.assertFalse(events[0]["remember"])
-        finally:
-            backend.close()
-
-    def test_remembered_metadata_is_safe_and_private(self):
-        backend = Backend("/bin/false")
-        old = os.environ.get("XDG_DATA_HOME")
-        os.environ["XDG_DATA_HOME"] = str(self.root / "data")
-        try:
-            directory = self.root / "data" / "vivo-office-kit" / "pairing"
-            directory.mkdir(mode=0o700, parents=True)
-            path = directory / "remembered.json"
-            record = {"version": 1, "pc_id": "pc", "phone_ip": "192.168.1.20", "local_ip": "192.168.1.2",
-                      "token": "a" * 64, "device_id": "phone", "ble_id": "", "first_use": True,
-                      "pin": "", "device_name": "My phone"}
-            path.write_text(json.dumps(record))
-            path.chmod(0o600)
-            self.assertEqual(backend.remembered(), {"phone_ip": "192.168.1.20", "device_name": "My phone"})
-            path.chmod(0o644)
-            self.assertIsNone(backend.remembered())
-        finally:
-            if old is None: os.environ.pop("XDG_DATA_HOME", None)
-            else: os.environ["XDG_DATA_HOME"] = old
-            backend.close()
-
-    def test_transport_loss_retries_with_resume(self):
-        root = self.root
-        class PadBackend(Backend):
-            def state_dir(self):
-                return root
-            def remembered(self):
-                path = root / "remembered.json"
-                return {"phone_ip": "192.168.1.20"} if path.exists() else None
-            def _forget_remembered(self):
-                (root / "remembered.json").unlink(missing_ok=True)
-        backend = PadBackend(self.cli('''import json, pathlib, sys
-root = pathlib.Path(__file__).parent
-record = root / "remembered.json"
-if "--forget-remembered" in sys.argv:
-    record.unlink(missing_ok=True)
-    raise SystemExit(0)
-with (root / "attempts").open("a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")
-record.write_text(json.dumps({"version":1,"phone_ip":"192.168.1.20","device_name":"Phone","token":"a"*64,"first_use":True}))
-record.chmod(0o600)
-print(json.dumps({"stage":"control_connected"}), flush=True)
-if "--resume" in sys.argv:
-    record.unlink(missing_ok=True)
-raise SystemExit(1)
-'''))
-        backend.retry_delay = lambda attempt: .01
-        events = []
-        try:
-            self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit": code}, None)))
-            attempts = [json.loads(line) for line in (self.root / "attempts").read_text().splitlines()]
-            self.assertEqual(len(attempts), 2)
-            self.assertNotIn("--resume", attempts[0])
-            self.assertIn("--resume", attempts[1])
-            self.assertIn("reconnect_wait", [event["stage"] for event in events])
-        finally:
-            backend.close()
-
-    def test_authorization_rejection_forgets_saved_phone(self):
-        root = self.root
-        class PadBackend(Backend):
-            def state_dir(self):
-                return root
-            def remembered(self):
-                path = root / "remembered.json"
-                return {"phone_ip": "192.168.1.20"} if path.exists() else None
-            def _forget_remembered(self):
-                (root / "remembered.json").unlink(missing_ok=True)
-        backend = PadBackend(self.cli('''import json, pathlib, sys
-root = pathlib.Path(__file__).parent
-record = root / "remembered.json"
-if "--forget-remembered" in sys.argv:
-    record.unlink(missing_ok=True)
-    raise SystemExit(0)
-record.write_text("{}")
-record.chmod(0o600)
-print(json.dumps({"stage":"reconnect_failed","code":"pairing_required"}), flush=True)
-raise SystemExit(1)
-'''))
-        events = []
-        try:
-            self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit": code}, None), resume=True))
-            self.assertIn("reconnect_pairing_required", [event["stage"] for event in events])
-            self.assertIsNone(backend.remembered())
-        finally:
-            backend.close()
+    def test_child_process_inherits_the_selected_interface_language(self):
+        from unittest.mock import patch
+        from . import i18n
+        backend = Backend(self.cli('import os,json\nprint(json.dumps({"language":os.environ.get("VOKIT_LANGUAGE")}))\n'))
+        with patch.dict(os.environ, {"VOKIT_LANGUAGE": "system"}):
+            try:
+                i18n.configure("ja")
+                value, error = self.wait(lambda done: backend.call(["native-status"], done))
+                self.assertIsNone(error)
+                self.assertEqual(value["language"], "ja")
+            finally:
+                backend.close()
+                i18n.configure("en")
 
 
 class TransferBoundaryTests(unittest.TestCase):
@@ -271,9 +315,7 @@ class BatchDispatchTests(unittest.TestCase):
     def test_connect_opens_pairing_without_ip_or_trust_toggle(self):
         from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
         class Backend(_TestBackend):
-            def pair(self, *args, **kwargs):
-                self.pair_arguments = args
-                self.pair_options = kwargs
+            def pair(self, *args, **kwargs): self.pair_arguments, self.pair_options = args, kwargs
         backend = Backend()
         app = Adw.Application(application_id="org.vokit.QRConnectTest")
         settings = _TestSettings()
@@ -283,44 +325,29 @@ class BatchDispatchTests(unittest.TestCase):
         window = OfficeWindow(app)
         try:
             self.assertEqual(window.phone_entry.get_text(), "")
-            window._connection_action()
+            window._start_pair()
             self.assertTrue(window.owned)
             self.assertEqual(backend.pair_arguments[0], "")
             self.assertTrue(backend.pair_arguments[1])
-            self.assertFalse(backend.pair_options["resume"])
-            self.assertTrue(backend.pair_options["remember"])
             self.assertNotIn("trust", settings.values)
-        finally:
-            window.shutdown()
-            window.destroy()
-            backend.close()
-
-    def test_startup_auto_reconnects_remembered_phone_once(self):
-        from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
-        class Backend(_TestBackend):
-            def __init__(self):
-                super().__init__()
-                self.pairs = []
-            def remembered(self):
-                return {"phone_ip": "192.168.1.20", "device_name": "Phone"}
-            def pair(self, *args, **kwargs):
-                self.pairs.append((args, kwargs))
-            def call(self, args, done):
-                if args[0] == "native-status":
-                    GLib.idle_add(lambda: done(None, "offline") or False)
-                    return None
-                return super().call(args, done)
-        backend = Backend()
-        app = Adw.Application(application_id="org.vokit.StartupResumeTest")
-        app.backend, app.settings = backend, _TestSettings()
-        app.register(None)
-        window = OfficeWindow(app)
-        try:
-            self.assertTrue(self.spin(lambda: len(backend.pairs) == 1))
-            self.assertTrue(backend.pairs[0][1]["resume"])
-            window._poll_status()
-            self.assertTrue(self.spin(lambda: not window.polling))
-            self.assertEqual(len(backend.pairs), 1)
+            self.assertEqual(backend.pair_options, {})
+            window.owned = False
+            window._start_pair(wifi_direct=True)
+            self.assertEqual(backend.pair_options, {"wifi_direct": True})
+            self.assertIn('45 seconds', window.pair_progress_label.get_text())
+            window.owned = False
+            window.region_row.set_selected(1)
+            window._start_pair(wifi_direct=True)
+            self.assertEqual(backend.pair_options, {"wifi_direct": True, "region": "china"})
+            self.assertEqual(settings.get("region"), "china")
+            window.owned = False
+            window._start_pair()
+            self.assertEqual(backend.pair_options, {"region": "china"})
+            window._pair_event({"stage":"pairing_failed", "code":"wifi_direct_backend_busy"})
+            self.assertIn("port is busy", window.receipt.get_text())
+            self.assertIn("port is busy", window.pair_progress_label.get_text())
+            window._pair_exited(1)
+            self.assertIsNotNone(window.pair_progress_dialog)
         finally:
             window.shutdown()
             window.destroy()

@@ -170,7 +170,7 @@ func (p *PhoneClient) post(ctx context.Context, path string, s *Session, body an
 }
 
 func (p *PhoneClient) Negotiate(ctx context.Context, s *Session) (map[string]bool, error) {
-	version := map[string]any{"version": "7.0.6", "connBaseVersionCode": 1155, "pcSuiteVersionCode": 70007, "timestamp": time.Now().UnixMilli(), "connectionId": s.ConnectionID, "pcDeviceId": s.Identity.DeviceID, "isAutoConnect": s.AutoConnect, "token": s.Token, "isOversea": true, "pcOsType": "linux", "pcOsVersion": runtime.GOOS + "/" + runtime.GOARCH}
+	version := map[string]any{"version": "7.0.6", "connBaseVersionCode": 1155, "pcSuiteVersionCode": 70007, "timestamp": time.Now().UnixMilli(), "connectionId": s.ConnectionID, "pcDeviceId": s.Identity.DeviceID, "isAutoConnect": s.AutoConnect, "token": s.Token, "isOversea": s.Region.Overseas(), "pcOsType": "linux", "pcOsVersion": runtime.GOOS + "/" + runtime.GOARCH}
 	var reply struct {
 		Code string `json:"code"`
 		Data struct {
@@ -183,12 +183,16 @@ func (p *PhoneClient) Negotiate(ctx context.Context, s *Session) (map[string]boo
 		return nil, fmt.Errorf("phone version: %w", err)
 	}
 	if reply.Code != "0000" {
-		return nil, fmt.Errorf("%w: phone rejected version negotiation", ErrPhoneAuthorization)
+		return nil, ErrPhoneAuthorization
 	}
 	if reply.Data.Suite < 70007 || reply.Data.Connbase < 1155 || reply.Data.ENP > 1 {
-		return nil, fmt.Errorf("%w: phone component versions are incompatible with this protocol milestone", ErrPhoneAuthorization)
+		return nil, ErrPhoneAuthorization
 	}
-	base := map[string]any{"pc_name": s.HostName, "pcDeviceId": s.Identity.DeviceID, "isLogin": false, "openid": "", "pcLoginAccount": "", "isAutoConnect": s.AutoConnect, "pcSystemType": "1", "isSupVdfs": false, "token": s.Token, "isPcOsSupportExtScreen": false, "pcBleId": s.Identity.DeviceID, "deviceAvatarUri": ""}
+	bleID := s.Identity.DeviceID
+	if !s.Region.Overseas() {
+		bleID = ""
+	}
+	base := map[string]any{"pc_name": s.HostName, "pcDeviceId": s.Identity.DeviceID, "isLogin": s.AccountOpenID != "", "openid": s.AccountOpenID, "pcLoginAccount": "", "isAutoConnect": s.AutoConnect, "pcSystemType": "1", "isSupVdfs": false, "token": s.Token, "isPcOsSupportExtScreen": false, "pcBleId": bleID, "deviceAvatarUri": ""}
 	var info struct {
 		Code string                     `json:"code"`
 		Data map[string]json.RawMessage `json:"data"`
@@ -197,7 +201,7 @@ func (p *PhoneClient) Negotiate(ctx context.Context, s *Session) (map[string]boo
 		return nil, fmt.Errorf("phone base info: %w", err)
 	}
 	if info.Code != "0000" || info.Data == nil {
-		return nil, fmt.Errorf("%w: phone rejected base-info negotiation", ErrPhoneAuthorization)
+		return nil, ErrPhoneAuthorization
 	}
 	s.StorageRoot = ""
 	s.DeviceName = ""
