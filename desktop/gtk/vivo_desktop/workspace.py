@@ -205,9 +205,11 @@ class WorkspacePicture(Gtk.Picture):
 class WorkspaceAppWindow(Adw.Window):
     """One Android app running on its own resizable virtual display."""
 
-    def __init__(self, app, service, app_info, on_closed=None):
-        super().__init__(application=app, title=str(app_info.get('label', 'App')), resizable=True)
+    def __init__(self, app, service, app_info, on_closed=None, mode='app'):
+        title_text = 'Phone mirror' if mode == 'mirror' else 'Desktop mode' if mode == 'desktop' else str(app_info.get('label', 'App'))
+        super().__init__(application=app, title=title_text, resizable=True)
         self.app_info = app_info
+        self.mode = mode
         self.service = service
         self.on_closed = on_closed
         self.closed = False
@@ -220,7 +222,7 @@ class WorkspaceAppWindow(Adw.Window):
         self.alloc_changed_at = 0.0
         self.resize_busy = False
         self.destroying = False
-        self.geom = (900, 700)
+        self.geom = (720, 1600) if mode == 'mirror' else (1200, 800) if mode == 'desktop' else (900, 700)
         self.pressed = False
         self.point = None
         self.origin = (0.0, 0.0)
@@ -233,13 +235,22 @@ class WorkspaceAppWindow(Adw.Window):
         bounds = monitor.get_geometry() if monitor else None
         max_width = min(1200, (bounds.width - 120) if bounds else 1000)
         max_height = min(850, (bounds.height - 140) if bounds else 800)
-        self.set_default_size(max(360, min(900, max_width)), max(260, min(700, max_height)))
-        self.set_size_request(280, 180)
+        if mode == 'mirror':
+            width = max(360, min(470, max_width))
+            height = max(480, min(900, max_height + 50))
+            self.set_default_size(width, height)
+            self.set_size_request(260, 420)
+        elif mode == 'desktop':
+            self.set_default_size(max(640, min(1200, max_width)), max(420, min(800, max_height)))
+            self.set_size_request(420, 280)
+        else:
+            self.set_default_size(max(360, min(900, max_width)), max(260, min(700, max_height)))
+            self.set_size_request(280, 180)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
         header.add_css_class('flat')
-        title = Adw.WindowTitle(title=str(app_info.get('label', 'App')))
+        title = Adw.WindowTitle(title=title_text)
         header.set_title_widget(title)
         header.set_decoration_layout(':minimize,close')
         toolbar.add_top_bar(header)
@@ -249,7 +260,7 @@ class WorkspaceAppWindow(Adw.Window):
         self.picture.set_vexpand(True)
         self.picture.set_can_shrink(True)
         try:
-            self.picture.set_content_fit(Gtk.ContentFit.FILL)
+            self.picture.set_content_fit(Gtk.ContentFit.CONTAIN if mode == 'mirror' else Gtk.ContentFit.FILL)
         except (AttributeError, TypeError):
             pass
         self.picture.set_focusable(True)
@@ -266,7 +277,7 @@ class WorkspaceAppWindow(Adw.Window):
         self.decoder = VideoPipeline(self.picture, self._set_status)
         self.connect('close-request', self._close_request)
         self._install_input()
-        self._size_timer = GLib.timeout_add(120, self._poll_size)
+        self._size_timer = GLib.timeout_add(120, self._poll_size) if self.mode != 'mirror' else None
         GLib.idle_add(self._begin)
 
     def _set_status(self, text, error=False):
@@ -286,14 +297,33 @@ class WorkspaceAppWindow(Adw.Window):
             return False
         def work():
             try:
-                response = self.service.call({
-                    'op': 'create', 'kind': 'app',
-                    'package': self.app_info.get('package', ''),
-                    'activity': self.app_info.get('activity', ''),
-                    'width': self.geom[0], 'height': self.geom[1],
-                    'dpi': 240, 'fps': 120, 'refresh': 120,
-                    'name': 'vokit-app',
-                }, timeout=20.0)
+                service = self.service or self.get_application().ensure_workspace()
+                self.service = service
+                if self.mode == 'mirror':
+                    request = {
+                        'op': 'create', 'kind': 'mirror',
+                        'source_display_id': 0,
+                        'width': self.geom[0], 'height': self.geom[1],
+                        'dpi': 240, 'fps': 60, 'refresh': 60,
+                        'name': 'vokit-mirror',
+                    }
+                elif self.mode == 'desktop':
+                    request = {
+                        'op': 'create', 'kind': 'desktop',
+                        'width': self.geom[0], 'height': self.geom[1],
+                        'dpi': 240, 'fps': 60, 'refresh': 120,
+                        'name': 'vokit-desktop',
+                    }
+                else:
+                    request = {
+                        'op': 'create', 'kind': 'app',
+                        'package': self.app_info.get('package', ''),
+                        'activity': self.app_info.get('activity', ''),
+                        'width': self.geom[0], 'height': self.geom[1],
+                        'dpi': 240, 'fps': 120, 'refresh': 120,
+                        'name': 'vokit-app',
+                    }
+                response = service.call(request, timeout=20.0)
             except (OSError, ValueError, RuntimeError) as error:
                 GLib.idle_add(self._set_status, str(error), True)
                 return
@@ -336,6 +366,8 @@ class WorkspaceAppWindow(Adw.Window):
     def _poll_size(self):
         if self.closed:
             return False
+        if self.mode == 'mirror':
+            return True
         if self.display_id is None or self.resize_busy or self.destroying:
             return True
         width, height = self.picture.get_width(), self.picture.get_height()
@@ -532,6 +564,9 @@ class WorkspaceWindow(Adw.Window):
         self.apps = []
         self.app_windows = {}
         self.closed = False
+        self.loading = False
+        self.loaded = False
+        self.retry_source = None
         self.set_default_size(860, 680)
         self.set_size_request(520, 400)
 
@@ -590,6 +625,10 @@ class WorkspaceWindow(Adw.Window):
         GLib.idle_add(update)
 
     def _begin(self):
+        if self.loading:
+            return False
+        self.loading = True
+        self._set_status('Connecting to phone apps…')
         def work():
             try:
                 service = self.app.ensure_workspace()
@@ -600,11 +639,29 @@ class WorkspaceWindow(Adw.Window):
                     raise RuntimeError('Workspace returned an invalid app list.')
                 GLib.idle_add(self._loaded, apps)
             except (OSError, ValueError, RuntimeError) as error:
-                self._set_status(str(error))
+                GLib.idle_add(self._load_failed, str(error))
         threading.Thread(target=work, daemon=True, name='vokit-workspace-apps').start()
         return False
 
+    def _load_failed(self, error):
+        self.loading = False
+        if not self.closed:
+            self._set_status(error + ' Retrying when the phone is available…')
+            if self.retry_source is None:
+                self.retry_source = GLib.timeout_add_seconds(3, self._retry)
+        return False
+
+    def _retry(self):
+        if self.closed or self.loaded:
+            self.retry_source = None
+            return False
+        self.retry_source = None
+        self._begin()
+        return False
+
     def _loaded(self, apps):
+        self.loading = False
+        self.loaded = True
         if self.closed:
             return False
         self.apps = [app for app in apps if isinstance(app, dict)]

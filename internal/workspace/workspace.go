@@ -32,15 +32,18 @@ const (
 )
 
 type Server struct {
-	serial    string
-	adbPath   string
-	jarPath   string
-	port      int
-	helper    *exec.Cmd
-	controlMu sync.Mutex
-	control   net.Conn
-	reader    *bufio.Reader
-	writer    *bufio.Writer
+	ctx            context.Context
+	explicitSerial string
+	serial         string
+	adbPath        string
+	jarPath        string
+	port           int
+	helper         *exec.Cmd
+	connectMu      sync.Mutex
+	controlMu      sync.Mutex
+	control        net.Conn
+	reader         *bufio.Reader
+	writer         *bufio.Writer
 }
 
 func findJar(explicit string) (string, error) {
@@ -98,6 +101,142 @@ func adbBinary() string {
 	return "adb"
 }
 
+func adbDevices(ctx context.Context, adbPath string) ([]string, error) {
+	command := exec.CommandContext(ctx, adbPath, "devices")
+	output, err := command.Output()
+	if err != nil {
+		return nil, errors.New("adb device discovery failed; install adb or connect a phone")
+	}
+	var devices []string
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "device" && !strings.HasPrefix(fields[0], "List") {
+			devices = append(devices, fields[0])
+		}
+	}
+	return devices, nil
+}
+
+func validEndpoint(endpoint string) bool {
+	if endpoint == "" || len(endpoint) > 256 || strings.ContainsAny(endpoint, " \t\r\n/") {
+		return false
+	}
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil || host == "" || port == "" {
+		return false
+	}
+	number, err := strconv.Atoi(port)
+	return err == nil && number > 0 && number < 65536
+}
+
+func savedEndpointPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		if home, homeErr := os.UserHomeDir(); homeErr == nil {
+			dir = filepath.Join(home, ".config")
+		}
+	}
+	return filepath.Join(dir, "vivo-office-kit", "adb_endpoint")
+}
+
+func readSavedEndpoint() string {
+	path := savedEndpointPath()
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	endpoint := strings.TrimSpace(string(data))
+	return strings.TrimSpace(endpoint)
+}
+
+func saveEndpoint(endpoint string) {
+	if !validEndpoint(endpoint) {
+		return
+	}
+	path := savedEndpointPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".adb-endpoint-")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.WriteString(endpoint + "\n"); err != nil {
+		tmp.Close()
+		return
+	}
+	if tmp.Close() != nil {
+		return
+	}
+	_ = os.Rename(name, path)
+}
+
+func connectEndpoint(ctx context.Context, adbPath, endpoint string) bool {
+	if !validEndpoint(endpoint) {
+		return false
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(connectCtx, adbPath, "connect", endpoint)
+	output, err := command.CombinedOutput()
+	text := strings.ToLower(string(output))
+	if err != nil && !strings.Contains(text, "already connected") {
+		return false
+	}
+	if strings.Contains(text, "failed") || strings.Contains(text, "cannot") || strings.Contains(text, "unable") {
+		return false
+	}
+	return strings.Contains(text, "connected") || strings.Contains(text, "already")
+}
+
+func parseMDNSLine(line string) string {
+	if !strings.Contains(line, "_adb-tls-connect._tcp") {
+		return ""
+	}
+	fields := strings.Fields(line)
+	for index := len(fields) - 1; index >= 0; index-- {
+		field := fields[index]
+		if !strings.Contains(field, ":") || strings.Contains(field, "_adb") {
+			continue
+		}
+		if host, port, err := net.SplitHostPort(field); err == nil && host != "" && port != "" {
+			if number, convErr := strconv.Atoi(port); convErr == nil && number > 0 && number < 65536 {
+				return net.JoinHostPort(host, port)
+			}
+		}
+	}
+	return ""
+}
+
+func mdnsEndpoints(ctx context.Context, adbPath string) []string {
+	discoverCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	command := exec.CommandContext(discoverCtx, adbPath, "mdns", "services")
+	output, err := command.Output()
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var endpoints []string
+	for _, line := range strings.Split(string(output), "\n") {
+		endpoint := parseMDNSLine(line)
+		if endpoint != "" && !seen[endpoint] {
+			seen[endpoint] = true
+			endpoints = append(endpoints, endpoint)
+		}
+	}
+	return endpoints
+}
+
+// FindDevice finds an authorized USB device or, when none is present,
+// reconnects to a paired wireless-debugging device advertised over mDNS.
 func FindDevice(ctx context.Context, adbPath, serial string) (string, error) {
 	if serial != "" {
 		return serial, nil
@@ -105,18 +244,30 @@ func FindDevice(ctx context.Context, adbPath, serial string) (string, error) {
 	if value := os.Getenv("VOKIT_ADB_SERIAL"); value != "" {
 		return value, nil
 	}
-	cmd := exec.CommandContext(ctx, adbPath, "devices")
-	output, err := cmd.Output()
-	if err != nil {
-		return "", errors.New("adb device discovery failed; install adb or connect a phone")
+	if devices, err := adbDevices(ctx, adbPath); err == nil && len(devices) > 0 {
+		for _, device := range devices {
+			if validEndpoint(device) {
+				saveEndpoint(device)
+			}
+		}
+		return devices[0], nil
 	}
-	for _, line := range strings.Split(string(output), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[1] == "device" && !strings.HasPrefix(fields[0], "List") {
-			return fields[0], nil
+	if saved := readSavedEndpoint(); saved != "" && connectEndpoint(ctx, adbPath, saved) {
+		if devices, err := adbDevices(ctx, adbPath); err == nil && len(devices) > 0 {
+			return devices[0], nil
 		}
 	}
-	return "", errors.New("no authorized ADB device found; connect USB or configure wireless ADB")
+	for _, endpoint := range mdnsEndpoints(ctx, adbPath) {
+		if !connectEndpoint(ctx, adbPath, endpoint) {
+			continue
+		}
+		devices, err := adbDevices(ctx, adbPath)
+		if err == nil && len(devices) > 0 {
+			saveEndpoint(endpoint)
+			return devices[0], nil
+		}
+	}
+	return "", errors.New("no authorized ADB device found; connect USB or enable paired Wireless debugging")
 }
 
 func adbRun(ctx context.Context, adbPath, serial string, args ...string) ([]byte, error) {
@@ -125,12 +276,14 @@ func adbRun(ctx context.Context, adbPath, serial string, args ...string) ([]byte
 }
 
 func (s *Server) startHelper(ctx context.Context) error {
-	if _, err := adbRun(ctx, s.adbPath, s.serial, "push", s.jarPath, helperRemote); err != nil {
+	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if _, err := adbRun(runCtx, s.adbPath, s.serial, "push", s.jarPath, helperRemote); err != nil {
 		return fmt.Errorf("cannot push workspace helper: %w", err)
 	}
 	// Remove a stale helper from a previous crash; this only matches our class.
-	_, _ = adbRun(ctx, s.adbPath, s.serial, "shell", "pkill", "-f", "com.vokit.workspace.WorkspaceServer")
-	forwardOutput, err := adbRun(ctx, s.adbPath, s.serial, "forward", "tcp:0", "localabstract:"+helperSocket)
+	_, _ = adbRun(runCtx, s.adbPath, s.serial, "shell", "pkill", "-f", "com.vokit.workspace.WorkspaceServer")
+	forwardOutput, err := adbRun(runCtx, s.adbPath, s.serial, "forward", "tcp:0", "localabstract:"+helperSocket)
 	if err != nil {
 		return fmt.Errorf("cannot forward workspace helper socket: %w", err)
 	}
@@ -153,22 +306,28 @@ func (s *Server) startHelper(ctx context.Context) error {
 	deadline := time.Now().Add(15 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(port), 300*time.Millisecond)
-		if err == nil {
+		conn, dialErr := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(port), 300*time.Millisecond)
+		if dialErr == nil {
+			s.controlMu.Lock()
 			s.control = conn
 			s.reader = bufio.NewReaderSize(conn, 64*1024)
 			s.writer = bufio.NewWriter(conn)
-			if _, err := s.writer.WriteString("{\"type\":\"control\"}\n"); err == nil {
-				err = s.writer.Flush()
+			_, helloErr := s.writer.WriteString("{\"type\":\"control\"}\n")
+			if helloErr == nil {
+				helloErr = s.writer.Flush()
 			}
-			if err == nil {
-				if _, err := s.controlCall(map[string]any{"op": "ping"}); err == nil {
+			s.controlMu.Unlock()
+			if helloErr == nil {
+				pingCtx, pingCancel := context.WithTimeout(ctx, 2*time.Second)
+				_, pingErr := s.controlCallTimeout(pingCtx, map[string]any{"op": "ping"})
+				pingCancel()
+				if pingErr == nil {
 					return nil
 				}
 			}
-			conn.Close()
+			s.invalidateControl()
 		}
-		lastErr = err
+		lastErr = dialErr
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -181,11 +340,51 @@ func (s *Server) startHelper(ctx context.Context) error {
 	return fmt.Errorf("workspace helper did not become ready: %w", lastErr)
 }
 
-func (s *Server) closeHelper() {
+func (s *Server) ensureHelper(ctx context.Context) error {
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	if s.isConnected() {
+		return nil
+	}
+	s.closeHelperLocked()
+	device, err := FindDevice(ctx, s.adbPath, s.explicitSerial)
+	if err != nil {
+		return err
+	}
+	s.serial = device
+	if err := s.startHelper(ctx); err != nil {
+		s.closeHelperLocked()
+		return err
+	}
+	return nil
+}
+
+func (s *Server) invalidateControl() {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
 	if s.control != nil {
 		_ = s.control.Close()
 		s.control = nil
 	}
+	s.reader = nil
+	s.writer = nil
+}
+
+func (s *Server) isConnected() bool {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	return s.control != nil
+}
+
+func (s *Server) closeHelperLocked() {
+	s.controlMu.Lock()
+	if s.control != nil {
+		_ = s.control.Close()
+		s.control = nil
+	}
+	s.reader = nil
+	s.writer = nil
+	s.controlMu.Unlock()
 	if s.port != 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, _ = adbRun(ctx, s.adbPath, s.serial, "forward", "--remove", "tcp:"+strconv.Itoa(s.port))
@@ -199,7 +398,19 @@ func (s *Server) closeHelper() {
 	}
 }
 
+func (s *Server) closeHelper() {
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	s.closeHelperLocked()
+}
+
 func (s *Server) controlCall(request map[string]any) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.controlCallTimeout(ctx, request)
+}
+
+func (s *Server) controlCallTimeout(ctx context.Context, request map[string]any) (map[string]any, error) {
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 	if s.control == nil {
@@ -209,16 +420,23 @@ func (s *Server) controlCall(request map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, errors.New("invalid workspace request")
 	}
-	_ = s.control.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(15 * time.Second)
+	}
+	_ = s.control.SetWriteDeadline(deadline)
 	if _, err := s.writer.Write(append(encoded, '\n')); err != nil {
+		s.dropControlLocked()
 		return nil, errors.New("workspace helper write failed")
 	}
 	if err := s.writer.Flush(); err != nil {
+		s.dropControlLocked()
 		return nil, errors.New("workspace helper write failed")
 	}
-	_ = s.control.SetReadDeadline(time.Now().Add(15 * time.Second))
+	_ = s.control.SetReadDeadline(deadline)
 	line, err := s.reader.ReadBytes('\n')
 	if err != nil || len(line) > 4*1024*1024 {
+		s.dropControlLocked()
 		return nil, errors.New("workspace helper response failed")
 	}
 	var response map[string]any
@@ -233,6 +451,36 @@ func (s *Server) controlCall(request map[string]any) (map[string]any, error) {
 		return response, errors.New(message)
 	}
 	return response, nil
+}
+
+func (s *Server) dropControlLocked() {
+	if s.control != nil {
+		_ = s.control.Close()
+		s.control = nil
+	}
+	s.reader = nil
+	s.writer = nil
+}
+
+func (s *Server) callControl(ctx context.Context, request map[string]any) (map[string]any, error) {
+	if err := s.ensureHelper(ctx); err != nil {
+		return nil, err
+	}
+	response, err := s.controlCallTimeout(ctx, request)
+	if err != nil && response == nil && !s.isConnected() {
+		if retryErr := s.ensureHelper(ctx); retryErr == nil {
+			response, err = s.controlCallTimeout(ctx, request)
+		}
+	}
+	if err == nil && request["op"] == "create" && request["kind"] == "desktop" {
+		if id, ok := response["display_id"].(float64); ok {
+			modeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			serial := s.serial
+			_, _ = adbRun(modeCtx, s.adbPath, serial, "shell", "wm", "set-display-windowing-mode", "-d", strconv.Itoa(int(id)), "5")
+			cancel()
+		}
+	}
+	return response, err
 }
 
 func listenPrivate(socket string) (net.Listener, func(), error) {
@@ -275,18 +523,6 @@ func Serve(ctx context.Context, socket, serial, jarPath string) error {
 	if err != nil {
 		return err
 	}
-	adb := adbBinary()
-	device, err := FindDevice(ctx, adb, serial)
-	if err != nil {
-		return err
-	}
-	server := &Server{serial: device, adbPath: adb, jarPath: jar}
-	if err := server.startHelper(ctx); err != nil {
-		server.closeHelper()
-		return err
-	}
-	defer server.closeHelper()
-
 	listener, cleanup, err := listenPrivate(socket)
 	if err != nil {
 		return err
@@ -294,6 +530,34 @@ func Serve(ctx context.Context, socket, serial, jarPath string) error {
 	defer cleanup()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
+
+	server := &Server{ctx: ctx, explicitSerial: serial, adbPath: adbBinary(), jarPath: jar}
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		for ctx.Err() == nil {
+			if err := server.ensureHelper(ctx); err != nil {
+				if !sleepContext(ctx, 2*time.Second) {
+					return
+				}
+				continue
+			}
+			if _, err := server.controlCall(map[string]any{"op": "ping"}); err != nil {
+				server.invalidateControl()
+				if !sleepContext(ctx, time.Second) {
+					return
+				}
+				continue
+			}
+			if !sleepContext(ctx, 3*time.Second) {
+				return
+			}
+		}
+	}()
+	defer func() {
+		server.closeHelper()
+		<-loopDone
+	}()
 
 	var workers sync.WaitGroup
 	defer workers.Wait()
@@ -316,6 +580,17 @@ func Serve(ctx context.Context, socket, serial, jarPath string) error {
 			defer conn.Close()
 			server.serveConnection(ctx, conn)
 		}()
+	}
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -343,7 +618,11 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		writeResponse(conn, map[string]any{"ok": false, "error": "missing operation"})
 		return
 	}
-	response, err := s.controlCall(request)
+	if op == "ping" {
+		writeResponse(conn, map[string]any{"ok": true, "workspace": true, "helper": s.isConnected(), "serial": s.serial})
+		return
+	}
+	response, err := s.callControl(ctx, request)
 	if err != nil && response == nil {
 		response = map[string]any{"ok": false, "error": err.Error()}
 	}
@@ -393,7 +672,14 @@ func (s *Server) serveStream(ctx context.Context, conn net.Conn, localReader *bu
 		writeResponse(conn, map[string]any{"ok": false, "error": "invalid displayId"})
 		return
 	}
-	helperConn, helperReader, err := helperStream(s.port, displayID)
+	if err := s.ensureHelper(ctx); err != nil {
+		writeResponse(conn, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.connectMu.Lock()
+	port := s.port
+	s.connectMu.Unlock()
+	helperConn, helperReader, err := helperStream(port, displayID)
 	if err != nil {
 		writeResponse(conn, map[string]any{"ok": false, "error": err.Error()})
 		return

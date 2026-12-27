@@ -170,6 +170,8 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.mirror_window = None
         self.desktop_window = None
         self.workspace_window = None
+        self.workspace_mirror_window = None
+        self.workspace_desktop_window = None
         self.account_logged_in = False
         self.auto_connect_started = False
         self.login_handle = None
@@ -285,7 +287,7 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.mirror_button = Gtk.Button(label="Open phone window", halign=Gtk.Align.START)
         self.mirror_button.add_css_class("suggested-action")
         self.mirror_button.connect("clicked", lambda *_: self._open_mirror())
-        self.mirror_button.set_sensitive(False)
+        self.mirror_button.set_sensitive(True)
         mirror.append(self.mirror_button)
         cards.append(mirror)
         workspace.append(cards)
@@ -1085,7 +1087,7 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.select_all.set_inconsistent(0 < len(files) < count)
         self.selection_updating = False
         self.preview_button.set_sensitive(self.connected and item is not None and not self.preview_busy)
-        self.mirror_button.set_sensitive(self.connected and not self.shutting_down)
+        self.mirror_button.set_sensitive(not self.shutting_down)
         self.connection_pill.set_visible(self.connected)
         self.connect_button.set_label("Disconnect" if self.owned else "Connected" if self.connected else "Connect phone")
         self.connect_button.set_sensitive(self.owned or not self.external_session)
@@ -1277,8 +1279,6 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.login_handle = self.backend.call(self._account_args("account-logout" if logout else "account-login"), completed)
 
     def _open_mirror(self, activation_token=""):
-        if not self.connected:
-            return
         dialog = Adw.Dialog(title="Choose display", content_width=360)
         content = box(True, 12)
         for method in (content.set_margin_top, content.set_margin_bottom, content.set_margin_start, content.set_margin_end):
@@ -1294,40 +1294,37 @@ class OfficeWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     def _open_phone_display(self, activation_token=""):
-        if not self.connected:
-            return
         try:
-            from .media import MirrorWindow
+            from .workspace import WorkspaceAppWindow
             if self.desktop_window:
                 self.desktop_window.stop()
                 self.desktop_window.set_visible(False)
-            if self.mirror_window is None:
-                self.mirror_window = MirrorWindow(self.app, self.backend)
-            self.mirror_window.set_connected(self.connected)
+            if self.workspace_mirror_window is None:
+                def closed(_window):
+                    self.workspace_mirror_window = None
+                self.workspace_mirror_window = WorkspaceAppWindow(
+                    self.app, None, {'label': 'Phone mirror'}, closed, mode='mirror')
             if activation_token:
-                self.mirror_window.set_startup_id(activation_token)
-            self.mirror_window.present()
-            self.mirror_window.start()
+                self.workspace_mirror_window.set_startup_id(activation_token)
+            self.workspace_mirror_window.present()
         except (ImportError, GLib.Error, RuntimeError):
-            self.receipt.set_text("Phone mirroring is unavailable. Check the media connection and reconnect.")
+            self.receipt.set_text("Phone mirroring is unavailable. Check the ADB connection and retry.")
 
     def _open_desktop(self, activation_token=""):
-        if not self.connected:
-            return
         try:
-            from .media import MirrorWindow
-            if self.mirror_window:
-                self.mirror_window.stop()
-                self.mirror_window.set_visible(False)
-            if self.desktop_window is None:
-                self.desktop_window = MirrorWindow(self.app, self.backend, mode="desktop")
-            self.desktop_window.set_connected(self.connected)
+            from .workspace import WorkspaceAppWindow
+            if self.workspace_mirror_window:
+                self.workspace_mirror_window.set_visible(False)
+            if self.workspace_desktop_window is None:
+                def closed(_window):
+                    self.workspace_desktop_window = None
+                self.workspace_desktop_window = WorkspaceAppWindow(
+                    self.app, None, {'label': 'Desktop mode'}, closed, mode='desktop')
             if activation_token:
-                self.desktop_window.set_startup_id(activation_token)
-            self.desktop_window.present()
-            self.desktop_window.start()
+                self.workspace_desktop_window.set_startup_id(activation_token)
+            self.workspace_desktop_window.present()
         except (ImportError, GLib.Error, RuntimeError):
-            self.receipt.set_text("Desktop mode is unavailable. Check the media connection and reconnect.")
+            self.receipt.set_text("Desktop mode is unavailable. Check the ADB connection and retry.")
 
     def _open_workspace(self):
         try:
@@ -1370,6 +1367,12 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.mirror_window.stop()
         if self.desktop_window:
             self.desktop_window.stop()
+        if self.workspace_mirror_window:
+            self.workspace_mirror_window.close()
+            self.workspace_mirror_window = None
+        if self.workspace_desktop_window:
+            self.workspace_desktop_window.close()
+            self.workspace_desktop_window = None
         for viewer in tuple(self.viewers):
             viewer.close()
 

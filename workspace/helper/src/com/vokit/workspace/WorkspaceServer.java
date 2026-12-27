@@ -188,24 +188,27 @@ public final class WorkspaceServer {
     private static JSONObject createDisplay(JSONObject request) throws Exception {
         String kind = request.optString("kind", "app");
         boolean desktop = "desktop".equals(kind);
+        boolean mirror = "mirror".equals(kind);
         int width = clamp(request.optInt("width", 900), 160, 4096);
         int height = clamp(request.optInt("height", 700), 160, 4096);
         int dpi = clamp(request.optInt("dpi", 240), 72, 640);
         int fps = clamp(request.optInt("fps", 60), 15, 120);
         int refresh = clamp(request.optInt("refresh", fps), 15, 120);
         int bitrate = clamp(request.optInt("bitrate", defaultBitrate(width, height, fps)), 500_000, 40_000_000);
-        String name = request.optString("name", desktop ? "vokit-desktop" : "vokit-app");
+        String name = request.optString("name", desktop ? "vokit-desktop" : mirror ? "vokit-mirror" : "vokit-app");
+        int sourceDisplayId = request.optInt("source_display_id", 0);
 
-        int flags = COMMON_FLAGS;
-        if (desktop) {
-            flags |= FLAG_ALLOWS_CONTENT_MODE_SWITCH;
-        } else {
-            flags |= FLAG_OWN_CONTENT_ONLY | FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS;
-        }
+        // vivo sets mirror_built_in_display=1, which makes displays using
+        // ALLOWS_CONTENT_MODE_SWITCH unable to host tasks. Use an ordinary
+        // system-decorated virtual display for desktop mode and switch that
+        // display to freeform windowing after creation instead.
+        int flags = COMMON_FLAGS | FLAG_OWN_CONTENT_ONLY | FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS;
 
         DisplayRecord record = new DisplayRecord();
         record.kind = kind;
         record.desktop = desktop;
+        record.mirror = mirror;
+        record.sourceDisplayId = sourceDisplayId;
         record.width = width;
         record.height = height;
         record.dpi = dpi;
@@ -228,28 +231,29 @@ public final class WorkspaceServer {
             if (refresh > 0) {
                 builder.setRequestedRefreshRate((float) refresh);
             }
-            VirtualDisplay vd = dm.createVirtualDisplay(builder.build());
+            VirtualDisplay vd;
+            if (mirror) {
+                vd = WorkspaceEnv.createMirrorDisplay(name, width, height, sourceDisplayId, surface);
+            } else {
+                vd = dm.createVirtualDisplay(builder.build());
+            }
             if (vd == null || vd.getDisplay() == null) {
                 encoder.stop();
                 throw new IllegalStateException("virtual display was not created");
             }
             int id = vd.getDisplay().getDisplayId();
             record.id = id;
+            record.inputDisplayId = mirror ? sourceDisplayId : id;
+            int[] sourceSize = mirror ? WorkspaceEnv.displayRealSize(sourceDisplayId) : null;
+            record.inputWidth = sourceSize != null && sourceSize.length == 2 && sourceSize[0] > 0 ? sourceSize[0] : width;
+            record.inputHeight = sourceSize != null && sourceSize.length == 2 && sourceSize[1] > 0 ? sourceSize[1] : height;
             record.virtualDisplay = vd;
             record.encoder = encoder;
             DISPLAYS.put(id, record);
 
             boolean launched = true;
-            if (!record.packageName.isEmpty()) {
+            if (!mirror && !record.packageName.isEmpty()) {
                 launched = WorkspaceEnv.launchActivity(id, record.packageName, record.activityName);
-            }
-            if (desktop) {
-                // Ensure the desktop display has a home/taskbar surface even when
-                // the client intends to open individual apps on it later.
-                try {
-                    WorkspaceEnv.launchActivity(id, "com.android.launcher3", null);
-                } catch (Throwable ignored) {
-                }
             }
             encoder.requestSyncFrame();
 
@@ -263,6 +267,8 @@ public final class WorkspaceServer {
             response.put("fps", fps);
             response.put("refresh", refresh);
             response.put("launched", launched);
+            response.put("input_width", record.inputWidth);
+            response.put("input_height", record.inputHeight);
             return response;
         } catch (Throwable error) {
             try {
@@ -298,6 +304,16 @@ public final class WorkspaceServer {
             record.encoder = replacement;
             record.width = width;
             record.height = height;
+            if (record.mirror) {
+                int[] sourceSize = WorkspaceEnv.displayRealSize(record.sourceDisplayId);
+                if (sourceSize != null && sourceSize.length == 2 && sourceSize[0] > 0) {
+                    record.inputWidth = sourceSize[0];
+                    record.inputHeight = sourceSize[1];
+                }
+            } else {
+                record.inputWidth = width;
+                record.inputHeight = height;
+            }
             if (old != null) {
                 old.stop();
             }
@@ -408,6 +424,7 @@ public final class WorkspaceServer {
             info.put("dpi", record.dpi);
             info.put("fps", record.fps);
             info.put("refresh", record.refreshRate);
+            info.put("source_display_id", record.sourceDisplayId);
             info.put("stage", "display");
             client.sendMetadata(info.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {
@@ -432,11 +449,11 @@ public final class WorkspaceServer {
             case "scroll":
                 return injectScroll(record, input);
             case "key":
-                return WorkspaceEnv.key(record.id, input.optString("action", "down").equals("up")
+                return WorkspaceEnv.key(record.inputDisplayId, input.optString("action", "down").equals("up")
                                 ? android.view.KeyEvent.ACTION_UP : android.view.KeyEvent.ACTION_DOWN,
                         input.optInt("keycode"), input.optInt("meta", 0));
             case "text":
-                return WorkspaceEnv.text(record.id, input.optString("text", ""));
+                return WorkspaceEnv.text(record.inputDisplayId, input.optString("text", ""));
             case "tap":
                 float x = (float) input.optDouble("x", 0);
                 float y = (float) input.optDouble("y", 0);
@@ -468,7 +485,23 @@ public final class WorkspaceServer {
         return sendTouch(record, motionAction, x, y, input.optInt("pointer", 0));
     }
 
-    private static boolean sendTouch(DisplayRecord record, int action, float x, float y, int pointerId) {
+    private static float scaleX(DisplayRecord record, float x) {
+        if (record.width <= 0 || record.inputWidth <= 0) {
+            return x;
+        }
+        return x * record.inputWidth / record.width;
+    }
+
+    private static float scaleY(DisplayRecord record, float y) {
+        if (record.height <= 0 || record.inputHeight <= 0) {
+            return y;
+        }
+        return y * record.inputHeight / record.height;
+    }
+
+    private static boolean sendTouch(DisplayRecord record, int action, float rawX, float rawY, int pointerId) {
+        float x = scaleX(record, rawX);
+        float y = scaleY(record, rawY);
         long now = SystemClock.uptimeMillis();
         long downTime;
         synchronized (record) {
@@ -491,15 +524,15 @@ public final class WorkspaceServer {
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         boolean result = false;
         if (event != null) {
-            result = WorkspaceEnv.inject(event, record.id);
+            result = WorkspaceEnv.inject(event, record.inputDisplayId);
             event.recycle();
         }
         return result;
     }
 
     private static boolean injectScroll(DisplayRecord record, JSONObject input) {
-        float x = (float) input.optDouble("x", 0);
-        float y = (float) input.optDouble("y", 0);
+        float x = scaleX(record, (float) input.optDouble("x", 0));
+        float y = scaleY(record, (float) input.optDouble("y", 0));
         float hscroll = (float) input.optDouble("hscroll", 0);
         float vscroll = (float) input.optDouble("vscroll", 0);
         long now = SystemClock.uptimeMillis();
@@ -517,7 +550,7 @@ public final class WorkspaceServer {
                 coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
         boolean result = false;
         if (event != null) {
-            result = WorkspaceEnv.inject(event, record.id);
+            result = WorkspaceEnv.inject(event, record.inputDisplayId);
             event.recycle();
         }
         return result;
@@ -537,6 +570,11 @@ public final class WorkspaceServer {
         int id;
         String kind;
         boolean desktop;
+        boolean mirror;
+        int sourceDisplayId;
+        int inputDisplayId;
+        int inputWidth;
+        int inputHeight;
         int width;
         int height;
         int dpi;

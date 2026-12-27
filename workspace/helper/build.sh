@@ -43,7 +43,7 @@ fi
 rm -rf build
 mkdir -p build/classes
 "$JAVAC" -source 8 -target 8 -Xlint:-options -classpath "$ANDROID_JAR" \
-  -d build/classes src/com/vokit/workspace/*.java
+  -d build/classes $(find src -name '*.java' | sort)
 "$D8" --lib "$ANDROID_JAR" --min-api 26 --output build/vokit-workspace.jar \
   $(find build/classes -name '*.class' | sort)
 mkdir -p "$ROOT/build"

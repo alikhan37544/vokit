@@ -4,14 +4,20 @@ import android.annotation.SuppressLint;
 import android.app.ActivityManager;
 import android.app.Application;
 import android.app.Instrumentation;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Point;
+import android.graphics.drawable.Drawable;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.IContentProvider;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -22,8 +28,11 @@ import android.view.InputEvent;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 
 import org.json.JSONArray;
+
+import java.io.ByteArrayOutputStream;
 import org.json.JSONObject;
 
 import java.lang.reflect.Constructor;
@@ -46,6 +55,8 @@ final class WorkspaceEnv {
     private static Method startActivityAsUser;
     private static Method injectInputEvent;
     private static Method setDisplayId;
+    private static Method getContentProviderExternalMethod;
+    private static boolean getContentProviderExternalNewVersion = true;
 
     private WorkspaceEnv() {
     }
@@ -154,6 +165,36 @@ final class WorkspaceEnv {
         return FakeContext.get().getPackageManager();
     }
 
+    static IContentProvider getContentProviderExternal(String name, IBinder token) {
+        try {
+            if (getContentProviderExternalMethod == null) {
+                try {
+                    getContentProviderExternalMethod = activityManager.getClass()
+                            .getMethod("getContentProviderExternal", String.class, int.class, IBinder.class, String.class);
+                } catch (NoSuchMethodException old) {
+                    getContentProviderExternalMethod = activityManager.getClass()
+                            .getMethod("getContentProviderExternal", String.class, int.class, IBinder.class);
+                    getContentProviderExternalNewVersion = false;
+                }
+            }
+            Object holder;
+            if (getContentProviderExternalNewVersion) {
+                holder = getContentProviderExternalMethod.invoke(activityManager, name, 0, token, null);
+            } else {
+                holder = getContentProviderExternalMethod.invoke(activityManager, name, 0, token);
+            }
+            if (holder == null) {
+                return null;
+            }
+            Field providerField = holder.getClass().getDeclaredField("provider");
+            providerField.setAccessible(true);
+            return (IContentProvider) providerField.get(holder);
+        } catch (Throwable error) {
+            System.err.println(TAG + ": content provider failed: " + error);
+            return null;
+        }
+    }
+
     static JSONArray listApps() throws Exception {
         PackageManager pm = packageManager();
         Intent intent = new Intent(Intent.ACTION_MAIN);
@@ -170,9 +211,45 @@ final class WorkspaceEnv {
             app.put("activity", activity.name);
             CharSequence label = info.loadLabel(pm);
             app.put("label", label == null ? activity.packageName : label.toString());
+            try {
+                Drawable drawable = info.loadIcon(pm);
+                if (drawable != null) {
+                    int size = 64;
+                    Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(bitmap);
+                    drawable.setBounds(0, 0, size, size);
+                    drawable.draw(canvas);
+                    ByteArrayOutputStream png = new ByteArrayOutputStream(4096);
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, png);
+                    bitmap.recycle();
+                    app.put("icon", android.util.Base64.encodeToString(png.toByteArray(), android.util.Base64.NO_WRAP));
+                }
+            } catch (Throwable error) {
+                if (apps.length() < 3) {
+                    System.err.println(TAG + ": icon failed for " + activity.packageName + ": " + error);
+                }
+            }
             apps.put(app);
         }
         return apps;
+    }
+
+    static VirtualDisplay createMirrorDisplay(String name, int width, int height, int sourceDisplayId, Surface surface) throws Exception {
+        Method method = DisplayManager.class.getMethod("createVirtualDisplay", String.class, int.class, int.class, int.class, Surface.class);
+        return (VirtualDisplay) method.invoke(null, name, width, height, sourceDisplayId, surface);
+    }
+
+    static int[] displayRealSize(int displayId) {
+        try {
+            android.view.Display display = displayManager.getDisplay(displayId);
+            if (display != null) {
+                Point point = new Point();
+                display.getRealSize(point);
+                return new int[]{point.x, point.y};
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     static boolean launchActivity(int displayId, String packageName, String activityName) {

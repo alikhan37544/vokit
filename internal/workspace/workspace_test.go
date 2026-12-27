@@ -26,6 +26,25 @@ func TestFindJarUsesExplicitAndEnvironmentPaths(t *testing.T) {
 	}
 }
 
+func TestWirelessEndpointParsing(t *testing.T) {
+	if endpoint := parseMDNSLine("adb-10BG1N0MEL0018S-abc _adb-tls-connect._tcp 192.168.1.8:37021"); endpoint != "192.168.1.8:37021" {
+		t.Fatalf("wrong mDNS endpoint: %q", endpoint)
+	}
+	if endpoint := parseMDNSLine("unrelated service 192.168.1.8:5555"); endpoint != "" {
+		t.Fatalf("unrelated service accepted: %q", endpoint)
+	}
+	for _, good := range []string{"192.168.1.8:37021", "[fe80::1]:5555", "phone.local:5555"} {
+		if !validEndpoint(good) {
+			t.Fatalf("valid endpoint rejected: %q", good)
+		}
+	}
+	for _, bad := range []string{"", "192.168.1.8", "192.168.1.8:0", "192.168.1.8:99999", "a b:123", "/tmp/socket:1"} {
+		if validEndpoint(bad) {
+			t.Fatalf("invalid endpoint accepted: %q", bad)
+		}
+	}
+}
+
 func TestListenPrivateCreatesSecureSocketAndReplacesOwnStaleSocket(t *testing.T) {
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "workspace.sock")
