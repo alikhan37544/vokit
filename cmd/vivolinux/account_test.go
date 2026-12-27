@@ -9,6 +9,26 @@ import (
 	"vivolinux/internal/vivo"
 )
 
+func TestLoginBrowserAvoidsAutomationDetection(t *testing.T) {
+	args := loginBrowserArguments("/tmp/private-profile", 45678)
+	for _, required := range []string{"--user-data-dir=/tmp/private-profile", "--remote-debugging-port=45678", "--remote-debugging-address=127.0.0.1", "--disable-blink-features=AutomationControlled"} {
+		found := false
+		for _, arg := range args {
+			if arg == required {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("login browser missing %s: %v", required, args)
+		}
+	}
+	for _, arg := range args {
+		if arg == "--remote-debugging-port=0" {
+			t.Fatal("login browser uses port 0 which triggers automation detection")
+		}
+	}
+}
+
 func TestOfficialLoginCallbackAndPrivateAccountStorage(t *testing.T) {
 	a, err := parseLoginPayload("account&secret-token&login-device&CN&&cloud&csrf")
 	if err != nil || a.DeviceID != "login-device" {

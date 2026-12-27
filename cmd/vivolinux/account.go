@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -179,6 +180,27 @@ func (c *loginCDP) call(ctx context.Context, method string, params any) (json.Ra
 	}
 }
 
+func freeLocalPort() (int, error) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return 0, errors.New("cannot prepare login browser control endpoint")
+	}
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port, nil
+}
+
+func loginBrowserArguments(profile string, port int) []string {
+	return []string{
+		"--user-data-dir=" + profile,
+		"--remote-debugging-port=" + strconv.Itoa(port),
+		"--remote-debugging-address=127.0.0.1",
+		"--disable-blink-features=AutomationControlled",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"about:blank",
+	}
+}
+
 func loginAccount(ctx context.Context, dir string, region vivo.Region) error {
 	id, err := vivo.LoadIdentity(dir)
 	if err != nil {
@@ -201,9 +223,13 @@ func loginAccount(ctx context.Context, dir string, region vivo.Region) error {
 		return errors.New("cannot create private login browser profile")
 	}
 	defer os.RemoveAll(profile)
+	port, err := freeLocalPort()
+	if err != nil {
+		return err
+	}
 	childCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	child := exec.CommandContext(childCtx, browser, "--user-data-dir="+profile, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "about:blank")
+	child := exec.CommandContext(childCtx, browser, loginBrowserArguments(profile, port)...)
 	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
 	if err = child.Start(); err != nil {
 		return errors.New("cannot start login browser")
@@ -226,13 +252,18 @@ func loginAccount(ctx context.Context, dir string, region vivo.Region) error {
 	}()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-	port := 0
-	for i := 0; i < 100 && port == 0; i++ {
-		if b, e := os.ReadFile(filepath.Join(profile, "DevToolsActivePort")); e == nil {
-			port, _ = strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
-		}
-		if port != 0 {
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
+	base := "127.0.0.1:" + strconv.Itoa(port)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		probe, _ := net.DialTimeout("tcp4", base, 200*time.Millisecond)
+		if probe != nil {
+			probe.Close()
 			break
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("login browser did not open its private control endpoint")
 		}
 		select {
 		case <-ctx.Done():
@@ -242,12 +273,6 @@ func loginAccount(ctx context.Context, dir string, region vivo.Region) error {
 		case <-ticker.C:
 		}
 	}
-	if port < 1 || port > 65535 {
-		return errors.New("login browser did not open its private control endpoint")
-	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	defer client.CloseIdleConnections()
-	base := "127.0.0.1:" + strconv.Itoa(port)
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+base+"/json/list", nil)
 	response, err := client.Do(req)
 	if err != nil {
