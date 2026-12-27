@@ -22,6 +22,7 @@ import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.IInterface;
 import android.os.SystemClock;
 import android.view.InputEvent;
@@ -57,6 +58,7 @@ final class WorkspaceEnv {
     private static Method setDisplayId;
     private static Method getContentProviderExternalMethod;
     private static boolean getContentProviderExternalNewVersion = true;
+    private static PowerManager.WakeLock wakeLock;
 
     private WorkspaceEnv() {
     }
@@ -232,6 +234,49 @@ final class WorkspaceEnv {
             apps.put(app);
         }
         return apps;
+    }
+
+    static synchronized void acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                PowerManager power = (PowerManager) FakeContext.get().getSystemService(Context.POWER_SERVICE);
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vokit:workspace");
+                wakeLock.setReferenceCounted(false);
+            }
+            if (!wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+        } catch (Throwable error) {
+            System.err.println(TAG + ": wake lock failed: " + error);
+        }
+    }
+
+    static synchronized void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static boolean requestDisplayPower(int displayId, boolean on) {
+        try {
+            Class<?> cls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Method getInstance = cls.getDeclaredMethod("getInstance");
+            Object global = getInstance.invoke(null);
+            try {
+                Method request = cls.getMethod("requestDisplayPower", int.class, int.class);
+                int state = on ? android.view.Display.STATE_ON : android.view.Display.STATE_OFF;
+                return (Boolean) request.invoke(global, displayId, state);
+            } catch (NoSuchMethodException old) {
+                Method request = cls.getMethod("requestDisplayPower", int.class, boolean.class);
+                return (Boolean) request.invoke(global, displayId, on);
+            }
+        } catch (Throwable error) {
+            System.err.println(TAG + ": display power failed: " + error);
+            return false;
+        }
     }
 
     static VirtualDisplay createMirrorDisplay(String name, int width, int height, int sourceDisplayId, Surface surface) throws Exception {

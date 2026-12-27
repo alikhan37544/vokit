@@ -60,6 +60,8 @@ public final class WorkspaceServer {
             | FLAG_DEVICE_DISPLAY_GROUP | FLAG_DESTROY_CONTENT_ON_REMOVAL;
 
     private static final Map<Integer, DisplayRecord> DISPLAYS = new ConcurrentHashMap<>();
+    private static final List<AudioClient> AUDIO_CLIENTS = new ArrayList<>();
+    private static WorkspaceAudio AUDIO_CAPTURE;
 
     interface FrameSink {
         void onConfig(byte[] data);
@@ -72,7 +74,23 @@ public final class WorkspaceServer {
     public static void main(String[] args) {
         try {
             WorkspaceEnv.init();
+            WorkspaceAudio.recoverVolume();
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    synchronized (AUDIO_CLIENTS) {
+                        if (AUDIO_CAPTURE != null) {
+                            AUDIO_CAPTURE.stop();
+                            AUDIO_CAPTURE = null;
+                        }
+                    }
+                    WorkspaceEnv.releaseWakeLock();
+                } catch (Throwable ignored) {
+                }
+            }));
             LocalServerSocket server = new LocalServerSocket(SOCKET_NAME);
+            Thread keeper = new Thread(WorkspaceServer::keepDisplaysAwake, "vokit-ws-power");
+            keeper.setDaemon(true);
+            keeper.start();
             System.err.println("vokit-workspace helper ready");
             while (true) {
                 LocalSocket socket = server.accept();
@@ -83,6 +101,26 @@ public final class WorkspaceServer {
         } catch (Throwable error) {
             error.printStackTrace(System.err);
             System.exit(1);
+        }
+    }
+
+    private static void keepDisplaysAwake() {
+        while (true) {
+            try {
+                if (!DISPLAYS.isEmpty()) {
+                    WorkspaceEnv.acquireWakeLock();
+                    for (DisplayRecord record : DISPLAYS.values()) {
+                        if (record.virtualDisplay != null) {
+                            WorkspaceEnv.requestDisplayPower(record.id, true);
+                        }
+                    }
+                }
+                Thread.sleep(500);
+            } catch (InterruptedException interrupted) {
+                return;
+            } catch (Throwable error) {
+                System.err.println("vokit-workspace power keeper error: " + error);
+            }
         }
     }
 
@@ -99,6 +137,8 @@ public final class WorkspaceServer {
             String type = hello.optString("type", "control");
             if ("stream".equals(type)) {
                 handleStream(socket, hello.getInt("displayId"), reader);
+            } else if ("audio".equals(type)) {
+                handleAudio(socket, reader);
             } else {
                 handleControl(socket, reader);
             }
@@ -189,6 +229,7 @@ public final class WorkspaceServer {
         String kind = request.optString("kind", "app");
         boolean desktop = "desktop".equals(kind);
         boolean mirror = "mirror".equals(kind);
+        boolean deferLaunch = request.optBoolean("defer_launch", false);
         int width = clamp(request.optInt("width", 900), 160, 4096);
         int height = clamp(request.optInt("height", 700), 160, 4096);
         int dpi = clamp(request.optInt("dpi", 240), 72, 640);
@@ -252,9 +293,11 @@ public final class WorkspaceServer {
             DISPLAYS.put(id, record);
 
             boolean launched = true;
-            if (!mirror && !record.packageName.isEmpty()) {
+            if (!mirror && !deferLaunch && !record.packageName.isEmpty()) {
                 launched = WorkspaceEnv.launchActivity(id, record.packageName, record.activityName);
             }
+            WorkspaceEnv.acquireWakeLock();
+            WorkspaceEnv.requestDisplayPower(id, true);
             encoder.requestSyncFrame();
 
             JSONObject response = new JSONObject();
@@ -339,6 +382,9 @@ public final class WorkspaceServer {
         if (record != null) {
             record.close();
         }
+        if (DISPLAYS.isEmpty()) {
+            WorkspaceEnv.releaseWakeLock();
+        }
         JSONObject response = new JSONObject();
         response.put("ok", true);
         return response;
@@ -411,6 +457,56 @@ public final class WorkspaceServer {
                 record.streams.remove(client);
             }
             client.close();
+        }
+    }
+
+    private static void handleAudio(LocalSocket socket, BufferedReader reader) throws IOException {
+        AudioClient client = new AudioClient(socket);
+        synchronized (AUDIO_CLIENTS) {
+            AUDIO_CLIENTS.add(client);
+            if (AUDIO_CAPTURE == null) {
+                WorkspaceAudio capture = new WorkspaceAudio(WorkspaceServer::broadcastAudio);
+                try {
+                    capture.start();
+                    AUDIO_CAPTURE = capture;
+                } catch (Throwable error) {
+                    System.err.println("vokit-workspace audio unavailable: " + error);
+                    AUDIO_CLIENTS.remove(client);
+                    client.close();
+                }
+            }
+        }
+        try {
+            while (reader.readLine() != null) {
+                // Audio connections are output-only; keep reading to notice close.
+            }
+        } catch (IOException ignored) {
+        } finally {
+            WorkspaceAudio capture = null;
+            synchronized (AUDIO_CLIENTS) {
+                AUDIO_CLIENTS.remove(client);
+                if (AUDIO_CLIENTS.isEmpty() && AUDIO_CAPTURE != null) {
+                    capture = AUDIO_CAPTURE;
+                    AUDIO_CAPTURE = null;
+                }
+            }
+            client.close();
+            if (capture != null) {
+                capture.stop();
+            }
+        }
+    }
+
+    private static void broadcastAudio(byte[] pcm) {
+        List<AudioClient> snapshot;
+        synchronized (AUDIO_CLIENTS) {
+            if (AUDIO_CLIENTS.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<>(AUDIO_CLIENTS);
+        }
+        for (AudioClient client : snapshot) {
+            client.sendAudio(pcm);
         }
     }
 
@@ -642,6 +738,47 @@ public final class WorkspaceServer {
                 header[4] = (byte) data.length;
                 out.write(header);
                 out.write(data);
+                out.flush();
+            } catch (IOException error) {
+                close();
+            }
+        }
+
+        synchronized void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    static final class AudioClient {
+        private final LocalSocket socket;
+        private final OutputStream out;
+        private volatile boolean closed;
+
+        AudioClient(LocalSocket socket) throws IOException {
+            this.socket = socket;
+            this.out = socket.getOutputStream();
+        }
+
+        synchronized void sendAudio(byte[] pcm) {
+            if (closed || pcm == null || pcm.length == 0) {
+                return;
+            }
+            try {
+                byte[] header = new byte[5];
+                header[0] = 3;
+                header[1] = (byte) (pcm.length >>> 24);
+                header[2] = (byte) (pcm.length >>> 16);
+                header[3] = (byte) (pcm.length >>> 8);
+                header[4] = (byte) pcm.length;
+                out.write(header);
+                out.write(pcm);
                 out.flush();
             } catch (IOException error) {
                 close();

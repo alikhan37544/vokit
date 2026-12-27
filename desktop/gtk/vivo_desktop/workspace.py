@@ -13,11 +13,11 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('Gst', '1.0')
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, Gst, Gtk, Pango
 
 from .media import (
     KEY_CODES, FramedRecords, SURFACE_SCROLL_PIXELS, VideoPipeline,
-    pinch_points, picture_point, scroll_ticks,
+    _push, pinch_points, picture_point, scroll_ticks,
 )
 
 
@@ -29,6 +29,9 @@ class WorkspaceService:
         self.socket_path = socket_path
         self.process = None
         self.lock = threading.Lock()
+        self.audio_lock = threading.Lock()
+        self.audio = None
+        self.audio_users = 0
         self.start()
 
     def start(self):
@@ -79,7 +82,30 @@ class WorkspaceService:
         finally:
             sock.close()
 
+    def acquire_audio(self):
+        with self.audio_lock:
+            self.audio_users += 1
+            if self.audio_users == 1:
+                try:
+                    self.audio = WorkspaceAudioPlayer(self.socket_path)
+                except (GLib.Error, RuntimeError, OSError):
+                    self.audio = None
+
+    def release_audio(self):
+        audio = None
+        with self.audio_lock:
+            self.audio_users = max(0, self.audio_users - 1)
+            if self.audio_users == 0 and self.audio is not None:
+                audio, self.audio = self.audio, None
+        if audio is not None:
+            audio.close()
+
     def close(self):
+        with self.audio_lock:
+            audio, self.audio = self.audio, None
+            self.audio_users = 0
+        if audio is not None:
+            audio.close()
         process, self.process = self.process, None
         if process and process.poll() is None:
             process.terminate()
@@ -91,6 +117,72 @@ class WorkspaceService:
         try:
             os.unlink(self.socket_path)
         except FileNotFoundError:
+            pass
+
+
+class WorkspaceAudioPlayer:
+    """Single shared desktop audio sink for workspace playback."""
+
+    def __init__(self, socket_path):
+        self.socket_path = socket_path
+        self.closed = threading.Event()
+        self.sock = None
+        self.pipeline = Gst.parse_launch(
+            'appsrc name=source ! queue max-size-buffers=4 leaky=downstream ! '
+            'audioconvert ! audioresample ! autoaudiosink sync=false'
+        )
+        self.source = self.pipeline.get_by_name('source')
+        self.source.set_property('caps', Gst.Caps.from_string(
+            'audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2'))
+        self.source.set_property('is-live', True)
+        self.source.set_property('do-timestamp', True)
+        self.source.set_property('format', Gst.Format.TIME)
+        self.pipeline.set_state(Gst.State.PLAYING)
+        self.thread = threading.Thread(target=self._run, daemon=True, name='vokit-workspace-audio')
+        self.thread.start()
+
+    def _run(self):
+        try:
+            sock = socket.socket(socket.AF_UNIX)
+            self.sock = sock
+            sock.settimeout(3)
+            sock.connect(self.socket_path)
+            sock.sendall(b'{"op":"audio"}\n')
+            sock.settimeout(0.05)
+            parser = FramedRecords()
+            while not self.closed.is_set():
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                for kind, body in parser.feed(data):
+                    if kind == 5:
+                        try:
+                            _push(self.source, body)
+                        except (RuntimeError, GLib.Error):
+                            return
+        except (OSError, ValueError, RuntimeError, GLib.Error):
+            pass
+        finally:
+            self.closed.set()
+            if self.sock:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        self.closed.set()
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            self.pipeline.set_state(Gst.State.NULL)
+        except Exception:
             pass
 
 
@@ -216,6 +308,7 @@ class WorkspaceAppWindow(Adw.Window):
         self.display_id = None
         self.decoder = None
         self.session = None
+        self.audio_acquired = False
         self.display_size = (900, 700)
         self.requested_alloc = None
         self.pending_alloc = None
@@ -341,6 +434,9 @@ class WorkspaceAppWindow(Adw.Window):
         self.display_id = int(response['display_id'])
         self.display_size = (int(response['width']), int(response['height']))
         self.requested_alloc = self.display_size
+        if hasattr(self.service, 'acquire_audio'):
+            self.service.acquire_audio()
+            self.audio_acquired = True
         self._set_status('Connecting video…')
         self.session = WorkspaceStream(
             self.service.socket_path, self.display_id, self.decoder,
@@ -537,6 +633,9 @@ class WorkspaceAppWindow(Adw.Window):
         self.closed = True
         if self.session:
             self.session.stop()
+        if self.audio_acquired and hasattr(self.service, 'release_audio'):
+            self.service.release_audio()
+            self.audio_acquired = False
         if self.decoder:
             self.decoder.close()
         display_id = self.display_id

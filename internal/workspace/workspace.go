@@ -466,18 +466,46 @@ func (s *Server) callControl(ctx context.Context, request map[string]any) (map[s
 	if err := s.ensureHelper(ctx); err != nil {
 		return nil, err
 	}
+	if request["op"] == "create" {
+		if kind, _ := request["kind"].(string); kind == "app" || kind == "desktop" {
+			request["defer_launch"] = true
+		}
+	}
 	response, err := s.controlCallTimeout(ctx, request)
 	if err != nil && response == nil && !s.isConnected() {
 		if retryErr := s.ensureHelper(ctx); retryErr == nil {
 			response, err = s.controlCallTimeout(ctx, request)
 		}
 	}
-	if err == nil && request["op"] == "create" && request["kind"] == "desktop" {
-		if id, ok := response["display_id"].(float64); ok {
-			modeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			serial := s.serial
-			_, _ = adbRun(modeCtx, s.adbPath, serial, "shell", "wm", "set-display-windowing-mode", "-d", strconv.Itoa(int(id)), "5")
-			cancel()
+	if err == nil && request["op"] == "create" {
+		kind, _ := request["kind"].(string)
+		if kind == "app" || kind == "desktop" {
+			if id, ok := response["display_id"].(float64); ok {
+				displayID := strconv.Itoa(int(id))
+				modeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				serial := s.serial
+				_, _ = adbRun(modeCtx, s.adbPath, serial, "shell", "wm", "set-ignore-orientation-request", "-d", displayID, "true")
+				if kind == "desktop" {
+					_, _ = adbRun(modeCtx, s.adbPath, serial, "shell", "wm", "set-display-windowing-mode", "-d", displayID, "5")
+				}
+				cancel()
+				if pkg, _ := request["package"].(string); pkg != "" {
+					activity, _ := request["activity"].(string)
+					launchCtx, launchCancel := context.WithTimeout(ctx, 10*time.Second)
+					launchResponse, launchErr := s.controlCallTimeout(launchCtx, map[string]any{
+						"op": "launch", "displayId": int(id), "package": pkg, "activity": activity,
+					})
+					launchCancel()
+					if launchErr != nil {
+						response["launched"] = false
+						response["launch_error"] = launchErr.Error()
+					} else if ok, _ := launchResponse["ok"].(bool); ok {
+						response["launched"] = true
+					} else {
+						response["launched"] = false
+					}
+				}
+			}
 		}
 	}
 	return response, err
@@ -614,6 +642,10 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 		s.serveStream(ctx, conn, reader, request)
 		return
 	}
+	if op == "audio" {
+		s.serveAudio(ctx, conn)
+		return
+	}
 	if op == "" {
 		writeResponse(conn, map[string]any{"ok": false, "error": "missing operation"})
 		return
@@ -649,6 +681,59 @@ func helperStream(port int, displayID int) (net.Conn, *bufio.Reader, error) {
 		return nil, nil, errors.New("workspace helper stream request failed")
 	}
 	return conn, bufio.NewReaderSize(conn, 64*1024), nil
+}
+
+func (s *Server) serveAudio(ctx context.Context, conn net.Conn) {
+	if err := s.ensureHelper(ctx); err != nil {
+		writeResponse(conn, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.connectMu.Lock()
+	port := s.port
+	s.connectMu.Unlock()
+	helperConn, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(port), 3*time.Second)
+	if err != nil {
+		writeResponse(conn, map[string]any{"ok": false, "error": "workspace audio connection failed"})
+		return
+	}
+	defer helperConn.Close()
+	stop := context.AfterFunc(ctx, func() {
+		_ = helperConn.Close()
+		_ = conn.Close()
+	})
+	defer stop()
+	if _, err := helperConn.Write([]byte("{\"type\":\"audio\"}\n")); err != nil {
+		return
+	}
+	helperReader := bufio.NewReaderSize(helperConn, 64*1024)
+	header := make([]byte, 5)
+	for {
+		if _, err := io.ReadFull(helperReader, header); err != nil {
+			return
+		}
+		kind := header[0]
+		length := binary.BigEndian.Uint32(header[1:])
+		if length > 65536 {
+			return
+		}
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(helperReader, payload); err != nil {
+			return
+		}
+		if kind != 3 {
+			continue
+		}
+		var packet [5]byte
+		packet[0] = 5
+		binary.BigEndian.PutUint32(packet[1:], length)
+		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write(packet[:]); err != nil {
+			return
+		}
+		if _, err := conn.Write(payload); err != nil {
+			return
+		}
+	}
 }
 
 func (s *Server) serveStream(ctx context.Context, conn net.Conn, localReader *bufio.Reader, request map[string]any) {

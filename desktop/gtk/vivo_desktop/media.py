@@ -45,7 +45,7 @@ class FramedRecords:
         records = []
         while len(self.buffer) >= 5:
             kind, size = struct.unpack_from('!BI', self.buffer)
-            limit = {1: 65536, 2: RECORD_LIMIT, 3: 65536, 4: 524288}.get(kind, -1)
+            limit = {1: 65536, 2: RECORD_LIMIT, 3: 65536, 4: 524288, 5: 262144}.get(kind, -1)
             if size > limit:
                 raise ValueError('Invalid phone media response.')
             if len(self.buffer) < size + 5:
