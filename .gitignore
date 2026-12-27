@@ -33,3 +33,6 @@ ui-reffernce-images/
 /.agents/
 /.claude/
 /skills-lock.json
+
+# Workspace helper intermediate build output
+/workspace/helper/build/

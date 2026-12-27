@@ -173,7 +173,7 @@ class Backend:
         self.cli_path = str(cli_path or (bindir/"vivolinux" if (bindir/"vivolinux").is_file() else shutil.which("vivolinux") or Path.cwd()/"build/vivolinux"))
         runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/vivolinux-{os.getuid()}"))
         directory = runtime/"vivolinux" if os.environ.get("XDG_RUNTIME_DIR") else runtime
-        self.native_socket, self.media_socket = str(directory/"native.sock"), str(directory/"media.sock")
+        self.native_socket, self.media_socket, self.workspace_socket = str(directory/"native.sock"), str(directory/"media.sock"), str(directory/"workspace.sock")
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="vivo-action")
         self.slots = threading.BoundedSemaphore(16)
         self.handles = set()

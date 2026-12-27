@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
+import threading
 
 import gi
 
@@ -168,6 +169,7 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.media_panel = None
         self.mirror_window = None
         self.desktop_window = None
+        self.workspace_window = None
         self.account_logged_in = False
         self.auto_connect_started = False
         self.login_handle = None
@@ -527,6 +529,10 @@ class OfficeWindow(Adw.ApplicationWindow):
         files.add_css_class("suggested-action")
         files.connect("clicked", lambda *_: self._navigate("files"))
         actions.append(files)
+        workspace = Gtk.Button(label="App workspace")
+        workspace.set_tooltip_text("Open the app drawer and run phone apps in independent windows")
+        workspace.connect("clicked", lambda *_: self._open_workspace())
+        actions.append(workspace)
         camera = Gtk.Button(label="Camera & microphone")
         camera.connect("clicked", lambda *_: self._open_camera())
         actions.append(camera)
@@ -1323,6 +1329,15 @@ class OfficeWindow(Adw.ApplicationWindow):
         except (ImportError, GLib.Error, RuntimeError):
             self.receipt.set_text("Desktop mode is unavailable. Check the media connection and reconnect.")
 
+    def _open_workspace(self):
+        try:
+            from .workspace import WorkspaceWindow
+            if self.workspace_window is None:
+                self.workspace_window = WorkspaceWindow(self.app, self)
+            self.workspace_window.present()
+        except (ImportError, GLib.Error, RuntimeError):
+            self.receipt.set_text("App workspace is unavailable. Check the workspace helper install.")
+
     def _open_camera(self):
         try:
             from .media import MediaPanel
@@ -1374,6 +1389,8 @@ class OfficeApplication(Adw.Application):
         self.test_exit = 0
         self.tray = None
         self.start_in_background = False
+        self._workspace = None
+        self._workspace_lock = threading.Lock()
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -1448,6 +1465,19 @@ class OfficeApplication(Adw.Application):
         self.activate()
         self.window.send_files(files)
 
+    def ensure_workspace(self):
+        with self._workspace_lock:
+            if self._workspace is None:
+                from .workspace import WorkspaceService
+                self._workspace = WorkspaceService(self.backend.cli_path, self.backend.workspace_socket)
+            return self._workspace
+
+    def close_workspace(self):
+        with self._workspace_lock:
+            service, self._workspace = self._workspace, None
+        if service is not None:
+            service.close()
+
     def _preferences(self, *_args):
         self.activate()
         self.window._navigate("settings")
@@ -1461,6 +1491,7 @@ class OfficeApplication(Adw.Application):
             self.tray.close()
         if self.window:
             self.window.shutdown()
+        self.close_workspace()
         self.backend.close()
         self.quit()
 
@@ -1469,6 +1500,7 @@ class OfficeApplication(Adw.Application):
             self.tray.close()
         if self.window:
             self.window.shutdown()
+        self.close_workspace()
         self.backend.close()
         Adw.Application.do_shutdown(self)
 

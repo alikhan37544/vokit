@@ -40,6 +40,7 @@ Usage:
   vivolinux mirror --serial SERIAL
   vivolinux camera --serial SERIAL
   vivolinux daemon [--socket PATH]
+  vivolinux workspace serve [--socket PATH] [--serial SERIAL] [--jar PATH]
   vivolinux status [--socket PATH]
 
 Flags must precede positional arguments. Doctor and device lists emit JSON.
@@ -87,6 +88,9 @@ func run(ctx context.Context, args []string, runner android.Runner) error {
 	}
 	if command == "account-login" || command == "account-status" || command == "account-logout" {
 		return runAccount(ctx, command, args[1:])
+	}
+	if command == "workspace" {
+		return runWorkspace(ctx, args[1:])
 	}
 	if command == "phone-certificate" {
 		return runPhoneCertificate(ctx, args[1:])

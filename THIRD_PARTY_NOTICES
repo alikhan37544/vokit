@@ -18,6 +18,8 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+The optional workspace helper was adapted in small part from scrcpy's shell-context approach (Copyright Genymobile, Apache License 2.0). No scrcpy binaries are bundled.
+
 The desktop uses system Python, PyGObject, GTK4, libadwaita and GStreamer
 libraries and plugins. Their licenses and enabled codecs depend on the
 distribution builds; consult the installed packages before redistributing

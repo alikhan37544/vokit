@@ -2,9 +2,12 @@ PREFIX ?= $(HOME)/.local
 GO ?= go
 PYTHON ?= python3
 
-.PHONY: build desktop test test-desktop install install-desktop install-app install-files install-system-config check-packaging
+.PHONY: build workspace-helper desktop test test-desktop install install-desktop install-app install-files install-system-config check-packaging
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -o build/vivolinux ./cmd/vivolinux
+
+workspace-helper:
+	sh workspace/helper/build.sh
 
 desktop:
 	$(PYTHON) -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); gi.require_version("Gst", "1.0"); from gi.repository import Gtk, Adw, Gst'
@@ -40,7 +43,8 @@ install-files:
 	install -Dm755 build/vivo-desktop "$(DESTDIR)$(PREFIX)/bin/vivo-desktop"
 	install -Dm755 build/vokit "$(DESTDIR)$(PREFIX)/bin/vokit"
 	install -d "$(DESTDIR)$(PREFIX)/lib/vivo-office-kit/vivo_desktop"
-	install -m644 desktop/gtk/vivo_desktop/__init__.py desktop/gtk/vivo_desktop/app.py desktop/gtk/vivo_desktop/backend.py desktop/gtk/vivo_desktop/helper.py desktop/gtk/vivo_desktop/media.py desktop/gtk/vivo_desktop/tray.py desktop/gtk/vivo_desktop/style.css "$(DESTDIR)$(PREFIX)/lib/vivo-office-kit/vivo_desktop/"
+	install -m644 desktop/gtk/vivo_desktop/__init__.py desktop/gtk/vivo_desktop/app.py desktop/gtk/vivo_desktop/backend.py desktop/gtk/vivo_desktop/helper.py desktop/gtk/vivo_desktop/media.py desktop/gtk/vivo_desktop/tray.py desktop/gtk/vivo_desktop/workspace.py desktop/gtk/vivo_desktop/style.css "$(DESTDIR)$(PREFIX)/lib/vivo-office-kit/vivo_desktop/"
+	if [ -f build/vokit-workspace.jar ]; then install -Dm644 build/vokit-workspace.jar "$(DESTDIR)$(PREFIX)/lib/vivo-office-kit/vokit-workspace.jar"; fi
 	install -Dm644 packaging/thunar/vokit.desktop "$(DESTDIR)$(PREFIX)/share/Thunar/sendto/vokit.desktop"
 	install -Dm644 packaging/desktop/vivo-office-kit.desktop "$(DESTDIR)$(PREFIX)/share/applications/vivo-office-kit.desktop"
 	install -Dm644 packaging/desktop/vivo-office-kit.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/vivo-office-kit.svg"

@@ -1,0 +1,239 @@
+package com.vokit.workspace;
+
+import android.annotation.SuppressLint;
+import android.app.ActivityManager;
+import android.app.Application;
+import android.app.Instrumentation;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.hardware.display.DisplayManager;
+import android.hardware.input.InputManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.IInterface;
+import android.os.SystemClock;
+import android.view.InputEvent;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+
+/** Hidden framework bridges used by the shell-privileged workspace helper. */
+@SuppressLint("PrivateApi,DiscouragedPrivateApi,BlockedPrivateApi")
+final class WorkspaceEnv {
+    private static final String TAG = "VokitWorkspace";
+    private static Class<?> activityThreadClass;
+    private static Object activityThread;
+    private static DisplayManager displayManager;
+    private static InputManager inputManager;
+    private static IInterface activityManager;
+    private static Method startActivityAsUser;
+    private static Method injectInputEvent;
+    private static Method setDisplayId;
+
+    private WorkspaceEnv() {
+    }
+
+    static void init() throws Exception {
+        if (android.os.Looper.myLooper() == null) {
+            android.os.Looper.prepare();
+            android.os.Looper looper = android.os.Looper.myLooper();
+            synchronized (android.os.Looper.class) {
+                Field mainLooper = android.os.Looper.class.getDeclaredField("sMainLooper");
+                mainLooper.setAccessible(true);
+                mainLooper.set(null, looper);
+            }
+        }
+        activityThreadClass = Class.forName("android.app.ActivityThread");
+        Constructor<?> constructor = activityThreadClass.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        activityThread = constructor.newInstance();
+        Field current = activityThreadClass.getDeclaredField("sCurrentActivityThread");
+        current.setAccessible(true);
+        current.set(null, activityThread);
+        Field systemThread = activityThreadClass.getDeclaredField("mSystemThread");
+        systemThread.setAccessible(true);
+        systemThread.setBoolean(activityThread, true);
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                Class<?> configurationController = Class.forName("android.app.ConfigurationController");
+                Class<?> internal = Class.forName("android.app.ActivityThreadInternal");
+                Constructor<?> c = configurationController.getDeclaredConstructor(internal);
+                c.setAccessible(true);
+                Object controller = c.newInstance(activityThread);
+                Field field = activityThreadClass.getDeclaredField("mConfigurationController");
+                field.setAccessible(true);
+                field.set(activityThread, controller);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            Class<?> bindDataClass = Class.forName("android.app.ActivityThread$AppBindData");
+            Constructor<?> c = bindDataClass.getDeclaredConstructor();
+            c.setAccessible(true);
+            Object bindData = c.newInstance();
+            ApplicationInfo applicationInfo = new ApplicationInfo();
+            applicationInfo.packageName = FakeContext.PACKAGE_NAME;
+            Field appInfo = bindDataClass.getDeclaredField("appInfo");
+            appInfo.setAccessible(true);
+            appInfo.set(bindData, applicationInfo);
+            Field bound = activityThreadClass.getDeclaredField("mBoundApplication");
+            bound.setAccessible(true);
+            bound.set(activityThread, bindData);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Application application = Instrumentation.newApplication(Application.class, FakeContext.get());
+            Field initial = activityThreadClass.getDeclaredField("mInitialApplication");
+            initial.setAccessible(true);
+            initial.set(activityThread, application);
+        } catch (Throwable ignored) {
+        }
+
+        displayManager = DisplayManager.class.getDeclaredConstructor(Context.class)
+                .newInstance(FakeContext.get());
+        inputManager = (InputManager) FakeContext.get().getSystemService(Context.INPUT_SERVICE);
+
+        Class<?> amNative = Class.forName("android.app.ActivityManagerNative");
+        Method getDefault = amNative.getDeclaredMethod("getDefault");
+        activityManager = (IInterface) getDefault.invoke(null);
+        Class<?> appThread = Class.forName("android.app.IApplicationThread");
+        Class<?> profiler = Class.forName("android.app.ProfilerInfo");
+        startActivityAsUser = activityManager.getClass().getMethod("startActivityAsUser",
+                appThread, String.class, Intent.class, String.class, IBinder.class, String.class,
+                int.class, int.class, profiler, Bundle.class, int.class);
+
+        injectInputEvent = InputManager.class.getMethod("injectInputEvent", InputEvent.class, int.class);
+        setDisplayId = InputEvent.class.getMethod("setDisplayId", int.class);
+    }
+
+    static Context getSystemContext() {
+        try {
+            Method method = activityThreadClass.getDeclaredMethod("getSystemContext");
+            Context context = (Context) method.invoke(activityThread);
+            for (String name : new String[]{"mBasePackageName", "mOpPackageName", "mPackageName"}) {
+                try {
+                    Field field = context.getClass().getDeclaredField(name);
+                    field.setAccessible(true);
+                    field.set(context, FakeContext.PACKAGE_NAME);
+                } catch (Throwable ignored) {
+                }
+            }
+            return context;
+        } catch (Throwable error) {
+            throw new RuntimeException(error);
+        }
+    }
+
+    static DisplayManager displayManager() {
+        return displayManager;
+    }
+
+    static InputManager inputManager() {
+        return inputManager;
+    }
+
+    static PackageManager packageManager() {
+        return FakeContext.get().getPackageManager();
+    }
+
+    static JSONArray listApps() throws Exception {
+        PackageManager pm = packageManager();
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> results = pm.queryIntentActivities(intent, 0);
+        JSONArray apps = new JSONArray();
+        for (ResolveInfo info : results) {
+            ActivityInfo activity = info.activityInfo;
+            if (activity == null || activity.packageName == null || activity.name == null) {
+                continue;
+            }
+            JSONObject app = new JSONObject();
+            app.put("package", activity.packageName);
+            app.put("activity", activity.name);
+            CharSequence label = info.loadLabel(pm);
+            app.put("label", label == null ? activity.packageName : label.toString());
+            apps.put(app);
+        }
+        return apps;
+    }
+
+    static boolean launchActivity(int displayId, String packageName, String activityName) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_MAIN);
+            intent.addCategory(Intent.CATEGORY_LAUNCHER);
+            if (activityName != null && !activityName.isEmpty()) {
+                intent.setComponent(new ComponentName(packageName, activityName));
+            } else {
+                intent.setPackage(packageName);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Bundle options = null;
+            if (Build.VERSION.SDK_INT >= 26) {
+                android.app.ActivityOptions launch = android.app.ActivityOptions.makeBasic();
+                launch.setLaunchDisplayId(displayId);
+                options = launch.toBundle();
+            }
+            startActivityAsUser.invoke(activityManager, null, FakeContext.PACKAGE_NAME, intent, null,
+                    null, null, 0, 0, null, options, -2);
+            return true;
+        } catch (Throwable error) {
+            System.err.println(TAG + ": launch failed: " + error);
+            return false;
+        }
+    }
+
+    static boolean inject(InputEvent event, int displayId) {
+        try {
+            setDisplayId.invoke(event, displayId);
+            boolean result = (Boolean) injectInputEvent.invoke(inputManager, event, 0);
+            if (!result) {
+                System.err.println(TAG + ": input injection returned false");
+            }
+            return result;
+        } catch (Throwable error) {
+            System.err.println(TAG + ": input failed: " + error);
+            if (error.getCause() != null) {
+                System.err.println(TAG + ": cause: " + error.getCause());
+            }
+            return false;
+        }
+    }
+
+    static boolean key(int displayId, int action, int keyCode, int metaState) {
+        long now = SystemClock.uptimeMillis();
+        KeyEvent event = new KeyEvent(now, now, action, keyCode, 0, metaState, 0, 0, 0, 0);
+        return inject(event, displayId);
+    }
+
+    static boolean text(int displayId, String value) {
+        KeyCharacterMap map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        KeyEvent[] events = map.getEvents(value.toCharArray());
+        if (events == null) {
+            return false;
+        }
+        for (KeyEvent event : events) {
+            if (!inject(event, displayId)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
