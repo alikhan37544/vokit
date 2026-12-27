@@ -83,6 +83,7 @@ public final class WorkspaceServer {
                             AUDIO_CAPTURE = null;
                         }
                     }
+                    WorkspaceEnv.leaveOffscreenInteractive();
                     WorkspaceEnv.releaseWakeLock();
                 } catch (Throwable ignored) {
                 }
@@ -108,6 +109,12 @@ public final class WorkspaceServer {
         while (true) {
             try {
                 if (!DISPLAYS.isEmpty()) {
+                    if (!WorkspaceEnv.isInteractive() && !WorkspaceEnv.isForcedPanelOff()) {
+                        WorkspaceEnv.enterOffscreenInteractive();
+                    }
+                    if (WorkspaceEnv.isForcedPanelOff()) {
+                        WorkspaceEnv.setPhysicalDisplayPower(false);
+                    }
                     WorkspaceEnv.acquireWakeLock();
                     for (DisplayRecord record : DISPLAYS.values()) {
                         if (record.virtualDisplay != null) {
@@ -385,6 +392,7 @@ public final class WorkspaceServer {
             record.close();
         }
         if (DISPLAYS.isEmpty()) {
+            WorkspaceEnv.leaveOffscreenInteractive();
             WorkspaceEnv.releaseWakeLock();
         }
         JSONObject response = new JSONObject();

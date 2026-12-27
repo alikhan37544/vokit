@@ -59,6 +59,10 @@ final class WorkspaceEnv {
     private static Method getContentProviderExternalMethod;
     private static boolean getContentProviderExternalNewVersion = true;
     private static PowerManager.WakeLock wakeLock;
+    private static PowerManager.WakeLock screenWakeLock;
+    private static volatile boolean forcedPanelOff;
+    private static Class<?> displayControlClass;
+    private static boolean displayControlTried;
 
     private WorkspaceEnv() {
     }
@@ -238,8 +242,8 @@ final class WorkspaceEnv {
 
     static synchronized void acquireWakeLock() {
         try {
+            PowerManager power = (PowerManager) FakeContext.get().getSystemService(Context.POWER_SERVICE);
             if (wakeLock == null) {
-                PowerManager power = (PowerManager) FakeContext.get().getSystemService(Context.POWER_SERVICE);
                 wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vokit:workspace");
                 wakeLock.setReferenceCounted(false);
             }
@@ -257,6 +261,146 @@ final class WorkspaceEnv {
                 wakeLock.release();
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    static boolean isInteractive() {
+        try {
+            PowerManager power = (PowerManager) FakeContext.get().getSystemService(Context.POWER_SERVICE);
+            return power.isInteractive();
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
+    static boolean isForcedPanelOff() {
+        return forcedPanelOff;
+    }
+
+    static synchronized boolean enterOffscreenInteractive() {
+        try {
+            PowerManager power = (PowerManager) FakeContext.get().getSystemService(Context.POWER_SERVICE);
+            if (screenWakeLock == null) {
+                int flags = PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP;
+                screenWakeLock = power.newWakeLock(flags, "vokit:workspace-offscreen");
+                screenWakeLock.setReferenceCounted(false);
+            }
+            if (!screenWakeLock.isHeld()) {
+                screenWakeLock.acquire();
+            }
+            for (int i = 0; i < 20 && !power.isInteractive(); i++) {
+                Thread.sleep(50);
+            }
+            boolean off = setPhysicalDisplayPower(false);
+            if (off) {
+                forcedPanelOff = true;
+            }
+            return off;
+        } catch (Throwable error) {
+            System.err.println(TAG + ": offscreen interactive failed: " + error);
+            return false;
+        }
+    }
+
+    static synchronized void leaveOffscreenInteractive() {
+        boolean restore = forcedPanelOff;
+        forcedPanelOff = false;
+        try {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                screenWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        if (restore) {
+            setPhysicalDisplayPower(true);
+        }
+    }
+
+    private static IBinder physicalDisplayToken() {
+        try {
+            Class<?> surfaceControl = Class.forName("android.view.SurfaceControl");
+            try {
+                Method internal = surfaceControl.getDeclaredMethod("getInternalDisplayToken");
+                internal.setAccessible(true);
+                IBinder token = (IBinder) internal.invoke(null);
+                if (token != null) {
+                    return token;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method ids = surfaceControl.getDeclaredMethod("getPhysicalDisplayIds");
+                ids.setAccessible(true);
+                long[] list = (long[]) ids.invoke(null);
+                if (list != null && list.length > 0) {
+                    Method tokenMethod = surfaceControl.getDeclaredMethod("getPhysicalDisplayToken", long.class);
+                    tokenMethod.setAccessible(true);
+                    IBinder token = (IBinder) tokenMethod.invoke(null, list[0]);
+                    if (token != null) {
+                        return token;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method builtIn = surfaceControl.getDeclaredMethod("getBuiltInDisplay", int.class);
+                builtIn.setAccessible(true);
+                IBinder token = (IBinder) builtIn.invoke(null, 0);
+                if (token != null) {
+                    return token;
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!displayControlTried) {
+            displayControlTried = true;
+            try {
+                Class<?> factory = Class.forName("com.android.internal.os.ClassLoaderFactory");
+                Method create = factory.getDeclaredMethod("createClassLoader", String.class, String.class, String.class,
+                        ClassLoader.class, int.class, boolean.class, String.class);
+                create.setAccessible(true);
+                String classpath = android.system.Os.getenv("SYSTEMSERVERCLASSPATH");
+                ClassLoader loader = (ClassLoader) create.invoke(null, classpath, null, null,
+                        ClassLoader.getSystemClassLoader(), 0, true, null);
+                displayControlClass = loader.loadClass("com.android.server.display.DisplayControl");
+                Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                load.setAccessible(true);
+                load.invoke(Runtime.getRuntime(), displayControlClass, "android_servers");
+            } catch (Throwable error) {
+                System.err.println(TAG + ": display control init failed: " + error);
+                displayControlClass = null;
+            }
+        }
+        if (displayControlClass != null) {
+            try {
+                long[] list = (long[]) displayControlClass.getMethod("getPhysicalDisplayIds").invoke(null);
+                if (list != null && list.length > 0) {
+                    return (IBinder) displayControlClass.getMethod("getPhysicalDisplayToken", long.class)
+                            .invoke(null, list[0]);
+                }
+            } catch (Throwable error) {
+                System.err.println(TAG + ": display control token failed: " + error);
+            }
+        }
+        return null;
+    }
+
+    static boolean setPhysicalDisplayPower(boolean on) {
+        try {
+            Class<?> surfaceControl = Class.forName("android.view.SurfaceControl");
+            IBinder token = physicalDisplayToken();
+            if (token == null) {
+                System.err.println(TAG + ": no physical display token");
+                return false;
+            }
+            Method set = surfaceControl.getDeclaredMethod("setDisplayPowerMode", IBinder.class, int.class);
+            set.setAccessible(true);
+            set.invoke(null, token, on ? 2 : 0);
+            return true;
+        } catch (Throwable error) {
+            System.err.println(TAG + ": physical display power failed: " + error);
+            return false;
         }
     }
 
