@@ -346,6 +346,13 @@ class WorkspaceAppWindow(Adw.Window):
         title = Adw.WindowTitle(title=title_text)
         header.set_title_widget(title)
         header.set_decoration_layout(':minimize,close')
+        self.desktop_apps_button = None
+        if mode == 'desktop':
+            self.desktop_apps_button = Gtk.Button(label='Apps')
+            self.desktop_apps_button.set_tooltip_text('Open the phone app drawer and launch apps on this desktop')
+            self.desktop_apps_button.set_sensitive(False)
+            self.desktop_apps_button.connect('clicked', lambda *_: self._show_desktop_apps())
+            header.pack_start(self.desktop_apps_button)
         toolbar.add_top_bar(header)
 
         self.picture = WorkspacePicture()
@@ -434,6 +441,8 @@ class WorkspaceAppWindow(Adw.Window):
         self.display_id = int(response['display_id'])
         self.display_size = (int(response['width']), int(response['height']))
         self.requested_alloc = self.display_size
+        if self.desktop_apps_button is not None:
+            self.desktop_apps_button.set_sensitive(True)
         if hasattr(self.service, 'acquire_audio'):
             self.service.acquire_audio()
             self.audio_acquired = True
@@ -444,6 +453,110 @@ class WorkspaceAppWindow(Adw.Window):
         )
         self.session.start()
         return False
+
+    def _show_desktop_apps(self):
+        if self.display_id is None:
+            return
+        dialog = Adw.Dialog(title='Phone apps', content_width=720, content_height=600)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for setter in (outer.set_margin_top, outer.set_margin_bottom, outer.set_margin_start, outer.set_margin_end):
+            setter(14)
+        search = Gtk.SearchEntry(placeholder_text='Search phone apps')
+        outer.append(search)
+        status = Gtk.Label(label='Loading apps…', xalign=0)
+        status.add_css_class('muted')
+        outer.append(status)
+        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_max_children_per_line(4)
+        flow.set_min_children_per_line(2)
+        flow.set_row_spacing(8)
+        flow.set_column_spacing(8)
+        scroll.set_child(flow)
+        outer.append(scroll)
+        dialog.set_child(outer)
+        state = {'apps': []}
+
+        def close_dialog(*_):
+            dialog.close()
+
+        def launch(info):
+            if self.display_id is None:
+                return
+            dialog.close()
+            display_id = self.display_id
+
+            def work():
+                try:
+                    self.service.call({
+                        'op': 'launch', 'displayId': display_id,
+                        'package': info.get('package', ''),
+                        'activity': info.get('activity', ''),
+                    }, timeout=10.0)
+                except (OSError, ValueError, RuntimeError) as error:
+                    GLib.idle_add(self._set_status, str(error), True)
+            threading.Thread(target=work, daemon=True, name='vokit-desktop-launch').start()
+
+        def populate(apps):
+            while True:
+                child = flow.get_first_child()
+                if child is None:
+                    break
+                flow.remove(child)
+            for info in apps:
+                button = Gtk.Button()
+                button.add_css_class('flat')
+                content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                content.set_halign(Gtk.Align.CENTER)
+                content.set_valign(Gtk.Align.CENTER)
+                content.set_size_request(140, 96)
+                image = Gtk.Image(icon_name='application-x-executable-symbolic', pixel_size=40)
+                icon = info.get('icon')
+                if isinstance(icon, str) and icon:
+                    try:
+                        texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(base64.b64decode(icon, validate=True)))
+                        image.set_from_paintable(texture)
+                        image.set_pixel_size(46)
+                    except (ValueError, TypeError, GLib.Error):
+                        pass
+                content.append(image)
+                text = Gtk.Label(label=str(info.get('label', info.get('package', ''))))
+                text.set_ellipsize(Pango.EllipsizeMode.END)
+                text.set_max_width_chars(17)
+                text.set_justify(Gtk.Justification.CENTER)
+                content.append(text)
+                button.set_child(content)
+                button.set_tooltip_text(str(info.get('package', '')))
+                button.connect('clicked', lambda _button, current=info: launch(current))
+                child = Gtk.FlowBoxChild()
+                child.set_child(button)
+                flow.append(child)
+            flow.show()
+
+        def filter_apps(*_):
+            query = search.get_text().strip().lower()
+            if not query:
+                populate(state['apps'])
+                return
+            populate([app for app in state['apps']
+                      if query in f"{app.get('label', '')} {app.get('package', '')}".lower()])
+
+        def load_apps():
+            try:
+                response = self.service.call({'op': 'apps'}, timeout=20.0)
+                apps = [app for app in response.get('apps', []) if isinstance(app, dict)]
+                def loaded():
+                    state['apps'] = apps
+                    populate(apps)
+                    status.set_text(f'{len(apps)} apps available · click one to open it in Desktop mode')
+                    return False
+                GLib.idle_add(loaded)
+            except (OSError, ValueError, RuntimeError) as error:
+                GLib.idle_add(status.set_text, str(error)[:240])
+        search.connect('search-changed', filter_apps)
+        threading.Thread(target=load_apps, daemon=True, name='vokit-desktop-apps').start()
+        dialog.present(self)
 
     def _stream_error(self, text):
         self._set_status(text, True)

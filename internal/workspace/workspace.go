@@ -489,6 +489,11 @@ func (s *Server) callControl(ctx context.Context, request map[string]any) (map[s
 					_, _ = adbRun(modeCtx, s.adbPath, serial, "shell", "wm", "set-display-windowing-mode", "-d", displayID, "5")
 				}
 				cancel()
+				if kind == "desktop" {
+					homeCtx, homeCancel := context.WithTimeout(ctx, 5*time.Second)
+					_, _ = s.controlCallTimeout(homeCtx, map[string]any{"op": "home", "displayId": int(id)})
+					homeCancel()
+				}
 				if pkg, _ := request["package"].(string); pkg != "" {
 					activity, _ := request["activity"].(string)
 					launchCtx, launchCancel := context.WithTimeout(ctx, 10*time.Second)

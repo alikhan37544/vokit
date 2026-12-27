@@ -194,6 +194,8 @@ public final class WorkspaceServer {
                 return destroyDisplay(request);
             case "launch":
                 return launchOnDisplay(request);
+            case "home":
+                return launchHomeOnDisplay(request);
             case "input":
                 return inputOnDisplay(request);
             default:
@@ -387,6 +389,21 @@ public final class WorkspaceServer {
         }
         JSONObject response = new JSONObject();
         response.put("ok", true);
+        return response;
+    }
+
+    private static JSONObject launchHomeOnDisplay(JSONObject request) throws Exception {
+        int id = request.getInt("displayId");
+        DisplayRecord record = DISPLAYS.get(id);
+        if (record == null) {
+            throw new IllegalStateException("display not found");
+        }
+        boolean launched = WorkspaceEnv.launchHomeActivity(id);
+        JSONObject response = new JSONObject();
+        response.put("ok", launched);
+        if (!launched) {
+            response.put("error", "home activity launch denied");
+        }
         return response;
     }
 

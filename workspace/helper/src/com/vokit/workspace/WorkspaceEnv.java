@@ -297,6 +297,22 @@ final class WorkspaceEnv {
         return null;
     }
 
+    static boolean launchHomeActivity(int displayId) {
+        try {
+            PackageManager pm = packageManager();
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo info = pm.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
+            if (info == null || info.activityInfo == null) {
+                return false;
+            }
+            return launchActivity(displayId, info.activityInfo.packageName, info.activityInfo.name);
+        } catch (Throwable error) {
+            System.err.println(TAG + ": home launch failed: " + error);
+            return false;
+        }
+    }
+
     static boolean launchActivity(int displayId, String packageName, String activityName) {
         try {
             Intent intent = new Intent(Intent.ACTION_MAIN);
