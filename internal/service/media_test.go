@@ -14,12 +14,12 @@ import (
 )
 
 func TestMediaRequestQualityValidation(t *testing.T) {
-	for _, r := range []MediaRequest{{Source: "screen"}, {Source: "camera", Facing: "rear"}, {Source: "camera", Facing: "front", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "1080p"}, {Source: "camera", Facing: "rear", AudioProbe: true}, {Source: "camera", Facing: "rear", Microphone: true}} {
+	for _, r := range []MediaRequest{{Source: "screen"}, {Source: "desktop"}, {Source: "camera", Facing: "rear"}, {Source: "camera", Facing: "front", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "1080p"}, {Source: "camera", Facing: "rear", AudioProbe: true}, {Source: "camera", Facing: "rear", Microphone: true}} {
 		if !validMediaRequest(r) {
 			t.Fatal("valid source rejected")
 		}
 	}
-	for _, r := range []MediaRequest{{Source: "screen", Quality: "720p"}, {Source: "screen", Facing: "front"}, {Source: "camera", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "4k"}, {Source: "camera", Facing: "other"}, {Source: "other"}, {Source: "screen", AudioProbe: true}, {Source: "screen", Microphone: true}} {
+	for _, r := range []MediaRequest{{Source: "screen", Quality: "720p"}, {Source: "screen", Facing: "front"}, {Source: "desktop", Facing: "front"}, {Source: "camera", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "4k"}, {Source: "camera", Facing: "other"}, {Source: "other"}, {Source: "screen", AudioProbe: true}, {Source: "screen", Microphone: true}} {
 		if validMediaRequest(r) {
 			t.Fatal("invalid source accepted")
 		}
@@ -109,6 +109,73 @@ func TestMediaPrivateDuplexAndDisconnectCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("media server did not stop")
+	}
+}
+
+func TestMediaInputBurstDoesNotDisconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "media.sock")
+	got := make(chan int, 1)
+	go ServeMedia(ctx, socket, func(ctx context.Context, r MediaRequest, c *MediaChannel) error {
+		if err := c.Info(map[string]bool{"ready": true}); err != nil {
+			return err
+		}
+		count := 0
+		for count < 40 {
+			select {
+			case <-c.Input:
+				count++
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		got <- count
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	var conn net.Conn
+	var err error
+	for until := time.Now().Add(time.Second); time.Now().Before(until); {
+		conn, err = net.Dial("unix", socket)
+		if err == nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "{\"source\":\"screen\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	var header [5]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(binary.BigEndian.Uint32(header[1:]))); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if _, err := io.WriteString(conn, "{\"kind\":\"scroll\"}\n"); err != nil {
+			t.Fatal("scroll burst closed the media socket")
+		}
+	}
+	select {
+	case count := <-got:
+		if count != 40 {
+			t.Fatalf("got %d input events", count)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scroll burst disconnected media")
 	}
 }
 

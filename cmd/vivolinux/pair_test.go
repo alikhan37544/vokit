@@ -15,11 +15,10 @@ func TestPairRejectsInvalidOptionsBeforeNetwork(t *testing.T) {
 		{"--phone", "8.8.8.8"}, {"--phone-cert-sha256", "invalid"},
 		{"--duration", "0s"}, {"--duration", "25h"}, {"unexpected"},
 		{"--local-ip", "not-an-ip"}, {"--phone", "localhost"},
-		{"--wifi-direct", "--local-ip", "192.168.49.1"},
-		{"--region", "unknown"}, {"--region", ""},
 		{"--phone", "::ffff:10.1.2.3%wlan0"},
 		{"--receive-dir", "relative"}, {"--receive-dir", "/"}, {"--receive-dir", "/tmp/../unsafe"},
 		{"--phone", "10.1.2.3", "--trust-scanned-phone", "--phone-cert-sha256", strings.Repeat("a", 64)},
+		{"--region", "mars"},
 	} {
 		if _, err := parsePairOptions(args); err == nil {
 			t.Fatalf("accepted invalid options %q", args)
@@ -33,29 +32,9 @@ func TestPairRejectsInvalidOptionsBeforeNetwork(t *testing.T) {
 	if err != nil || !options.trustScanned || options.phone.IsValid() {
 		t.Fatal("explicit first-use policy rejected", err)
 	}
-	options, err = parsePairOptions([]string{"--wifi-direct", "--trust-scanned-phone"})
-	if err != nil || !options.wifiDirect {
-		t.Fatal("Wi-Fi Direct mode rejected", err)
-	}
-	if options.region != "overseas" {
-		t.Fatal("changed default region")
-	}
-	options, err = parsePairOptions([]string{"--resume", "--state-dir", "/tmp/private"})
-	if err != nil || !options.resume || options.remember {
-		t.Fatal("resume options rejected", err)
-	}
-	if _, err := parsePairOptions([]string{"--resume", "--forget-remembered"}); err == nil {
-		t.Fatal("combined resume/forget options accepted")
-	}
-	for _, direct := range []bool{false, true} {
-		args := []string{"--region", "china"}
-		if direct {
-			args = append(args, "--wifi-direct")
-		}
-		options, err = parsePairOptions(args)
-		if err != nil || options.region != "china" || options.wifiDirect != direct {
-			t.Fatal("China mode rejected", err)
-		}
+	options, err = parsePairOptions([]string{"--account", "--region", "china"})
+	if err != nil || !options.account || options.region != "china" {
+		t.Fatal("account LAN options rejected", err)
 	}
 }
 

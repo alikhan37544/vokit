@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"vivolinux/internal/vivo"
 )
 
 func TestOfficialLoginCallbackAndPrivateAccountStorage(t *testing.T) {
@@ -17,10 +19,19 @@ func TestOfficialLoginCallbackAndPrivateAccountStorage(t *testing.T) {
 			t.Fatal("invalid login callback accepted")
 		}
 	}
-	if !isAccountCallback(loginCallback + "?openid=fixture") {
+	if !isAccountCallback(chinaLoginCallback+"?openid=fixture") || !isAccountCallback(overseasLoginCallback) {
 		t.Fatal("official callback rejected")
 	}
-	for _, u := range []string{"http://psuite.vivo.com.cn/vbusiness/account/cookie/getHtml?openid=x", loginCallback, "https://psuite.vivo.com.cn.evil.invalid/vbusiness/account/cookie/getHtml?openid=x", "https://user@psuite.vivo.com.cn/vbusiness/account/cookie/getHtml?openid=x"} {
+	if !passportSignedIn("https://in-passport.vivo.com/#/personalCenter?lang=en", "in-passport.vivo.com") || passportSignedIn("https://in-passport.vivo.com/#/loginByCode?lang=en", "in-passport.vivo.com") {
+		t.Fatal("overseas signed-in passport page detection failed")
+	}
+	if accountEndpoints(vivo.RegionOverseas).loginURL != "https://in-passport.vivo.com/#/login?client_id=130&redirect_uri="+overseasLoginCallback+"&type=1&theme=light&lang=en" {
+		t.Fatal("overseas login did not use the India passport")
+	}
+	if accountEndpoints(vivo.RegionChina).callbackHost != "psuite.vivo.com.cn" {
+		t.Fatal("China login host changed")
+	}
+	for _, u := range []string{"http://psuite.vivo.com.cn/vbusiness/account/cookie/getHtml?openid=x", "https://psuite.vivo.com.cn.evil.invalid/vbusiness/account/cookie/getHtml?openid=x", "https://in-psuite.vivo.com.evil.invalid/vbusiness/account/cookie/getHtml", "https://user@psuite.vivo.com.cn/vbusiness/account/cookie/getHtml?openid=x", "https://user@in-psuite.vivo.com/vbusiness/account/cookie/getHtml", "https://passport.vivo.com.cn/vbusiness/account/cookie/getHtml?openid=x", "https://in-passport.vivo.com/vbusiness/account/cookie/getHtml"} {
 		if isAccountCallback(u) {
 			t.Fatal("untrusted login callback accepted")
 		}

@@ -31,13 +31,7 @@ type PhoneClient struct {
 
 var errCertificatePinMismatch = errors.New("phone certificate changed; pinned certificate mismatch")
 
-var ErrPhoneAuthorization = errors.New("phone authorization or supported protocol changed; scan a fresh QR")
-
-func NeedsPairing(err error) bool {
-	var status *HTTPStatusError
-	return errors.Is(err, ErrPhoneAuthorization) || errors.Is(err, errCertificatePinMismatch) ||
-		(errors.As(err, &status) && (status.Status == 401 || status.Status == 403))
-}
+var ErrPhoneLocked = errors.New("unlock the phone and keep Office Kit open")
 
 var ErrControlDisconnected = errors.New("phone closed the control transport; scan a fresh QR to reconnect")
 
@@ -155,11 +149,8 @@ func (p *PhoneClient) post(ctx context.Context, path string, s *Session, body an
 		}
 		return errors.New("phone TLS/network request failed; verify its certificate pin and reachability")
 	}
-	if response.StatusCode == 445 || response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized {
+	if response.StatusCode == 445 || response.StatusCode == http.StatusForbidden {
 		response.Body.Close()
-		if response.StatusCode == http.StatusUnauthorized || path == "/version" || path == "/base-info" {
-			return ErrPhoneAuthorization
-		}
 		return ErrFilePermission
 	}
 	if target == nil {
@@ -182,11 +173,14 @@ func (p *PhoneClient) Negotiate(ctx context.Context, s *Session) (map[string]boo
 	if err := p.post(ctx, "/version", s, version, 4*time.Second, &reply); err != nil {
 		return nil, fmt.Errorf("phone version: %w", err)
 	}
+	if reply.Code == "0007" {
+		return nil, ErrPhoneLocked
+	}
 	if reply.Code != "0000" {
-		return nil, ErrPhoneAuthorization
+		return nil, errors.New("phone rejected version negotiation")
 	}
 	if reply.Data.Suite < 70007 || reply.Data.Connbase < 1155 || reply.Data.ENP > 1 {
-		return nil, ErrPhoneAuthorization
+		return nil, errors.New("phone component versions are incompatible with this protocol milestone")
 	}
 	bleID := s.Identity.DeviceID
 	if !s.Region.Overseas() {
@@ -201,17 +195,10 @@ func (p *PhoneClient) Negotiate(ctx context.Context, s *Session) (map[string]boo
 		return nil, fmt.Errorf("phone base info: %w", err)
 	}
 	if info.Code != "0000" || info.Data == nil {
-		return nil, ErrPhoneAuthorization
+		return nil, errors.New("phone rejected base-info negotiation")
 	}
 	s.StorageRoot = ""
 	s.DeviceName = ""
-	s.PhoneDeviceID, s.PhoneBleID = "", ""
-	for key, target := range map[string]*string{"mobileDeviceId": &s.PhoneDeviceID, "phoneBleId": &s.PhoneBleID} {
-		var value string
-		if json.Unmarshal(info.Data[key], &value) == nil && len(value) <= 512 && !strings.ContainsAny(value, "\x00\r\n") && value != "0" {
-			*target = strings.TrimSpace(value)
-		}
-	}
 	var deviceName string
 	if json.Unmarshal(info.Data["mobileDeviceName"], &deviceName) == nil && len(deviceName) <= 256 && !strings.ContainsAny(deviceName, "\x00\r\n") {
 		s.DeviceName = strings.TrimSpace(deviceName)
@@ -404,6 +391,11 @@ func (p *PhoneClient) controlFeatures(ctx context.Context, s *Session, interval 
 					case options.MirrorPermission <- allowed:
 					default:
 					}
+				}
+			}
+			if options.DesktopPermissionState != nil {
+				if allowed, ok := desktopPermission(data); ok {
+					options.DesktopPermissionState(allowed)
 				}
 			}
 			if options.FilePermission != nil || options.FilePermissionState != nil {

@@ -21,8 +21,22 @@ import (
 	"vivolinux/internal/vivo"
 )
 
-const loginCallback = "https://psuite.vivo.com.cn/vbusiness/account/cookie/getHtml"
-const accountLoginURL = "https://passport.vivo.com.cn/#/login?client_id=130&redirect_uri=" + loginCallback + "&type=1&theme=light&lang=zh_CN"
+const chinaLoginCallback = "https://psuite.vivo.com.cn/vbusiness/account/cookie/getHtml"
+const overseasLoginCallback = "https://in-psuite.vivo.com/vbusiness/account/cookie/getHtml"
+
+type accountLoginEndpoints struct {
+	callbackHost string
+	passportHost string
+	callback     string
+	loginURL     string
+}
+
+func accountEndpoints(region vivo.Region) accountLoginEndpoints {
+	if region == vivo.RegionChina {
+		return accountLoginEndpoints{"psuite.vivo.com.cn", "passport.vivo.com.cn", chinaLoginCallback, "https://passport.vivo.com.cn/#/login?client_id=130&redirect_uri=" + chinaLoginCallback + "&type=1&theme=light&lang=zh_CN"}
+	}
+	return accountLoginEndpoints{"in-psuite.vivo.com", "in-passport.vivo.com", overseasLoginCallback, "https://in-passport.vivo.com/#/login?client_id=130&redirect_uri=" + overseasLoginCallback + "&type=1&theme=light&lang=en"}
+}
 
 var errLoginRequired = errors.New("sign in to the same vivo account as the phone")
 var errLoginBrowserCommand = errors.New("login browser context is not ready")
@@ -55,14 +69,46 @@ func parseLoginPayload(payload string) (vivoAccount, error) {
 	return a, nil
 }
 
-func isAccountCallback(value string) bool {
+func accountCallbackHost(value string) string {
 	u, err := url.Parse(value)
-	return err == nil && u.Scheme == "https" && u.Host == "psuite.vivo.com.cn" && u.User == nil && u.Path == "/vbusiness/account/cookie/getHtml" && u.Query().Has("openid")
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Path != "/vbusiness/account/cookie/getHtml" {
+		return ""
+	}
+	if u.Host == "psuite.vivo.com.cn" || u.Host == "in-psuite.vivo.com" {
+		return u.Host
+	}
+	return ""
+}
+
+func isAccountCallback(value string) bool {
+	return accountCallbackHost(value) != ""
+}
+
+func passportSignedIn(value, passportHost string) bool {
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "https" && u.Host == passportHost && u.User == nil && strings.Contains(u.Fragment, "personalCenter")
+}
+
+func readAccountFile(path string, value any) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != uint32(os.Getuid()) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 65536 {
+		return errors.New("account file must be private, user-owned, regular, and not a symlink")
+	}
+	return json.NewDecoder(io.LimitReader(f, 65537)).Decode(value)
 }
 
 func loadAccount(dir string) (vivoAccount, error) {
 	var a vivoAccount
-	if err := readDirectConfigFile(filepath.Join(dir, "account.json"), uint32(os.Getuid()), true, &a); err != nil || !validAccount(a) {
+	if err := readAccountFile(filepath.Join(dir, "account.json"), &a); err != nil || !validAccount(a) {
 		return a, errLoginRequired
 	}
 	return a, nil
@@ -133,7 +179,7 @@ func (c *loginCDP) call(ctx context.Context, method string, params any) (json.Ra
 	}
 }
 
-func loginAccount(ctx context.Context, dir string) error {
+func loginAccount(ctx context.Context, dir string, region vivo.Region) error {
 	id, err := vivo.LoadIdentity(dir)
 	if err != nil {
 		return err
@@ -248,7 +294,8 @@ func loginAccount(ctx context.Context, dir string) error {
 	if _, err = cdp.call(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": script}); err != nil {
 		return err
 	}
-	if _, err = cdp.send(ctx, "Page.navigate", map[string]any{"url": accountLoginURL}); err != nil {
+	endpoints := accountEndpoints(region)
+	if _, err = cdp.send(ctx, "Page.navigate", map[string]any{"url": endpoints.loginURL}); err != nil {
 		return errors.New("cannot open vivo sign-in")
 	}
 	for {
@@ -275,7 +322,13 @@ func loginAccount(ctx context.Context, dir string) error {
 			URL   string `json:"url"`
 			Value string `json:"value"`
 		}
-		if json.Unmarshal(result, &outer) != nil || json.Unmarshal([]byte(outer.Result.Value), &page) != nil || !isAccountCallback(page.URL) {
+		if json.Unmarshal(result, &outer) != nil || json.Unmarshal([]byte(outer.Result.Value), &page) != nil {
+			continue
+		}
+		if accountCallbackHost(page.URL) != endpoints.callbackHost {
+			if passportSignedIn(page.URL, endpoints.passportHost) {
+				_, _ = cdp.send(ctx, "Page.navigate", map[string]any{"url": endpoints.callback})
+			}
 			continue
 		}
 		account, e := parseLoginPayload(page.Value)
@@ -289,18 +342,23 @@ func loginAccount(ctx context.Context, dir string) error {
 func runAccount(ctx context.Context, command string, args []string) error {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	dir := flags.String("state-dir", "build/pairing", "private pairing state")
+	regionName := flags.String("region", "overseas", "pairing region: overseas or china")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return errors.New("account commands take flags only")
 	}
+	region, err := vivo.ParseRegion(*regionName)
+	if err != nil {
+		return err
+	}
 	switch command {
 	case "account-status":
 		_, err := loadAccount(*dir)
 		return printJSON(map[string]bool{"logged_in": err == nil})
 	case "account-login":
-		if err := loginAccount(ctx, *dir); err != nil {
+		if err := loginAccount(ctx, *dir, region); err != nil {
 			return err
 		}
 		return printJSON(map[string]bool{"logged_in": true})
@@ -310,9 +368,6 @@ func runAccount(ctx context.Context, command string, args []string) error {
 		}
 		if err := os.Remove(filepath.Join(*dir, "account.json")); err != nil && !os.IsNotExist(err) {
 			return errors.New("cannot remove local account")
-		}
-		if err := forgetRemembered(*dir); err != nil {
-			return err
 		}
 		return printJSON(map[string]bool{"logged_in": false})
 	}
