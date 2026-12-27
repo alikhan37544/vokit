@@ -23,6 +23,7 @@ import (
 	"vivolinux/internal/desktop"
 	"vivolinux/internal/service"
 	"vivolinux/internal/vivo"
+	"vivolinux/internal/workspace"
 )
 
 type pairOptions struct {
@@ -149,6 +150,26 @@ func localLANIP() (string, error) {
 	return "", errors.New("no private IPv4 LAN address found; specify --local-ip")
 }
 
+func localLANIPFor(phone netip.Addr) (string, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return "", errors.New("cannot enumerate LAN interfaces; specify --local-ip")
+	}
+	for _, device := range interfaces {
+		if device.Flags&net.FlagUp == 0 || device.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, _ := device.Addrs()
+		for _, value := range addresses {
+			prefix, err := netip.ParsePrefix(value.String())
+			if err == nil && prefix.Addr().Is4() && prefix.Addr().IsPrivate() && prefix.Contains(phone) {
+				return prefix.Addr().String(), nil
+			}
+		}
+	}
+	return "", errors.New("phone is not on a local private IPv4 network")
+}
+
 // The URI is secret input on stdin, never a process argument or diagnostic string.
 func writeQR(ctx context.Context, uri, path string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
@@ -209,10 +230,21 @@ func runPair(ctx context.Context, args []string) error {
 		}
 		defer bridge.Close()
 	}
+	var gatewayHint netip.Addr
+	if options.account && !options.phone.IsValid() {
+		if gateway, gatewayErr := netip.ParseAddr(workspace.DefaultGateway()); gatewayErr == nil && gateway.IsPrivate() {
+			gatewayHint = gateway
+		}
+	}
 	if options.localIP == "" {
-		options.localIP, err = localLANIP()
-		if err != nil {
-			return err
+		if gatewayHint.IsValid() {
+			options.localIP, _ = localLANIPFor(gatewayHint)
+		}
+		if options.localIP == "" {
+			options.localIP, err = localLANIP()
+			if err != nil {
+				return err
+			}
 		}
 	}
 	id, err := vivo.LoadIdentity(options.stateDir)
@@ -267,7 +299,11 @@ func runPair(ctx context.Context, args []string) error {
 			options.trustScanned = true
 		}
 		stage("account_search")
-		link, err := connectAccountLAN(ctx, account, session, options.localIP, options.phone)
+		hint := options.phone
+		if !hint.IsValid() {
+			hint = gatewayHint
+		}
+		link, err := connectAccountLAN(ctx, account, session, options.localIP, hint)
 		if err != nil {
 			return err
 		}
@@ -475,6 +511,9 @@ func runPair(ctx context.Context, args []string) error {
 	}
 	features.Connected = func() {
 		connected.Store(true)
+		if phoneAddress.IsValid() {
+			_ = workspace.SavePhoneAddress(phoneAddress.String())
+		}
 		if options.notifications {
 			if bridge.Notify(testCtx, "connected") != nil {
 				stage("notification_unavailable")

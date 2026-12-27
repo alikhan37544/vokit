@@ -301,6 +301,51 @@ class BatchDispatchTests(unittest.TestCase):
             window.destroy()
             backend.close()
 
+    def test_account_connection_auto_reconnects_after_disconnect(self):
+        from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
+        class Backend(_TestBackend):
+            def __init__(self):
+                super().__init__()
+                self.pair_calls = []
+                self.disconnects = 0
+            def call(self, args, done):
+                if args[0] == "native-status":
+                    self.calls.append(args)
+                    GLib.idle_add(lambda: done({"connected": False, "device_name": "Fixture phone"}, None) or False)
+                    return type("Handle", (), {"finished": type("Event", (), {"is_set": lambda self: True})(), "terminate": lambda self: None})()
+                return super().call(args, done)
+            def pair(self, *args, **kwargs):
+                self.pair_calls.append((args, kwargs))
+            def disconnect(self):
+                self.disconnects += 1
+        backend = Backend()
+        app = Adw.Application(application_id="org.vokit.AutoReconnectTest")
+        app.backend, app.settings = backend, _TestSettings()
+        app.register(None)
+        window = OfficeWindow(app)
+        try:
+            self.assertTrue(self.spin(lambda: any(call[0] == "account-status" for call in backend.calls)))
+            window.account_logged_in = True
+            window._start_pair(account=True)
+            self.assertEqual(len(backend.pair_calls), 1)
+            self.assertTrue(window.owned)
+            window._pair_exited(0)
+            self.assertFalse(window.owned)
+            self.assertIsNotNone(window.reconnect_source)
+            window._cancel_reconnect()
+            self.assertTrue(self.spin(lambda: not window.connected))
+            window._reconnect_account()
+            self.assertEqual(len(backend.pair_calls), 2)
+            self.assertTrue(backend.pair_calls[1][1].get("account"))
+            window.disconnect_requested = True
+            window._pair_exited(0)
+            self.assertIsNone(window.reconnect_source)
+            self.assertEqual(backend.disconnects, 0)
+        finally:
+            window.shutdown()
+            window.destroy()
+            backend.close()
+
     def test_send_queue_and_batch_download_use_all_selected_files(self):
         from unittest.mock import patch
         from .app import Adw, OfficeWindow, _TestBackend, _TestSettings

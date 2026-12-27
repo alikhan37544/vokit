@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,7 @@ type Server struct {
 	control        net.Conn
 	reader         *bufio.Reader
 	writer         *bufio.Writer
+	wake           chan struct{}
 }
 
 func findJar(explicit string) (string, error) {
@@ -102,7 +104,9 @@ func adbBinary() string {
 }
 
 func adbDevices(ctx context.Context, adbPath string) ([]string, error) {
-	command := exec.CommandContext(ctx, adbPath, "devices")
+	deviceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(deviceCtx, adbPath, "devices")
 	output, err := command.Output()
 	if err != nil {
 		return nil, errors.New("adb device discovery failed; install adb or connect a phone")
@@ -139,43 +143,122 @@ func savedEndpointPath() string {
 	return filepath.Join(dir, "vivo-office-kit", "adb_endpoint")
 }
 
-func readSavedEndpoint() string {
-	path := savedEndpointPath()
+func configPath(name string) string {
+	return filepath.Join(filepath.Dir(savedEndpointPath()), name)
+}
+
+func readPrivateConfig(name string) string {
+	path := configPath(name)
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 {
+		return ""
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Getuid()) {
 		return ""
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
-	endpoint := strings.TrimSpace(string(data))
-	return strings.TrimSpace(endpoint)
+	return strings.TrimSpace(string(data))
+}
+
+func writePrivateConfig(name, value string) error {
+	path := configPath(name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".vokit-")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(value + "\n"); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func readSavedEndpoint() string {
+	return readPrivateConfig("adb_endpoint")
 }
 
 func saveEndpoint(endpoint string) {
 	if !validEndpoint(endpoint) {
 		return
 	}
-	path := savedEndpointPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
+	_ = writePrivateConfig("adb_endpoint", endpoint)
+}
+
+func phoneAddressPath() string {
+	return configPath("phone_address")
+}
+
+// SavePhoneAddress records the phone address discovered by the native session
+// so the ADB workspace daemon can retry the legacy tcpip:5555 endpoint even if
+// DHCP assigned the phone a new address.
+func SavePhoneAddress(address string) error {
+	addr, err := netip.ParseAddr(strings.TrimSpace(address))
+	if err != nil || !addr.IsPrivate() || addr.Zone() != "" {
+		return errors.New("invalid private phone address")
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".adb-endpoint-")
+	return writePrivateConfig("phone_address", addr.Unmap().String())
+}
+
+func readPhoneAddress() string {
+	value := readPrivateConfig("phone_address")
+	addr, err := netip.ParseAddr(value)
+	if err != nil || !addr.IsPrivate() || addr.Zone() != "" {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+func defaultGatewayFromRoute(table string) string {
+	var best string
+	bestMetric := -1
+	for _, line := range strings.Split(table, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
+			continue
+		}
+		flags, flagsErr := strconv.ParseUint(fields[3], 16, 32)
+		gateway, gatewayErr := strconv.ParseUint(fields[2], 16, 32)
+		metric, metricErr := strconv.Atoi(fields[6])
+		if flagsErr != nil || gatewayErr != nil || metricErr != nil || flags&0x2 == 0 || gateway == 0 {
+			continue
+		}
+		if bestMetric >= 0 && metric >= bestMetric {
+			continue
+		}
+		address, ok := netip.AddrFromSlice([]byte{byte(gateway), byte(gateway >> 8), byte(gateway >> 16), byte(gateway >> 24)})
+		if !ok || !address.Is4() || !address.IsPrivate() {
+			continue
+		}
+		best = address.String()
+		bestMetric = metric
+	}
+	return best
+}
+
+// DefaultGateway returns the private IPv4 gateway of the active route. When
+// the PC is connected to the phone's hotspot, this is the phone's address.
+func DefaultGateway() string {
+	data, err := os.ReadFile("/proc/net/route")
 	if err != nil {
-		return
+		return ""
 	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.WriteString(endpoint + "\n"); err != nil {
-		tmp.Close()
-		return
-	}
-	if tmp.Close() != nil {
-		return
-	}
-	_ = os.Rename(name, path)
+	return defaultGatewayFromRoute(string(data))
 }
 
 func connectEndpoint(ctx context.Context, adbPath, endpoint string) bool {
@@ -252,22 +335,113 @@ func FindDevice(ctx context.Context, adbPath, serial string) (string, error) {
 		}
 		return devices[0], nil
 	}
-	if saved := readSavedEndpoint(); saved != "" && connectEndpoint(ctx, adbPath, saved) {
-		if devices, err := adbDevices(ctx, adbPath); err == nil && len(devices) > 0 {
-			return devices[0], nil
-		}
+	var candidates []string
+	if saved := readSavedEndpoint(); saved != "" {
+		candidates = append(candidates, saved)
 	}
-	for _, endpoint := range mdnsEndpoints(ctx, adbPath) {
-		if !connectEndpoint(ctx, adbPath, endpoint) {
-			continue
+	if address := readPhoneAddress(); address != "" {
+		candidates = append(candidates, net.JoinHostPort(address, "5555"))
+	}
+	if gateway := DefaultGateway(); gateway != "" {
+		candidates = append(candidates, net.JoinHostPort(gateway, "5555"))
+	}
+	seen := map[string]bool{}
+	tryEndpoints := func(endpoints []string) (string, bool) {
+		for _, endpoint := range endpoints {
+			if seen[endpoint] || !validEndpoint(endpoint) {
+				continue
+			}
+			seen[endpoint] = true
+			if !connectEndpoint(ctx, adbPath, endpoint) {
+				continue
+			}
+			devices, err := adbDevices(ctx, adbPath)
+			if err == nil && len(devices) > 0 {
+				saveEndpoint(endpoint)
+				return devices[0], true
+			}
 		}
-		devices, err := adbDevices(ctx, adbPath)
-		if err == nil && len(devices) > 0 {
-			saveEndpoint(endpoint)
-			return devices[0], nil
-		}
+		return "", false
+	}
+	if device, ok := tryEndpoints(candidates); ok {
+		return device, nil
+	}
+	if device, ok := tryEndpoints(mdnsEndpoints(ctx, adbPath)); ok {
+		return device, nil
 	}
 	return "", errors.New("no authorized ADB device found; connect USB or enable paired Wireless debugging")
+}
+
+func validPairingCode(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for _, r := range code {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// PairWireless pairs with Android's Wireless debugging dialog and then
+// connects to the TLS endpoint advertised over mDNS.
+func PairWireless(ctx context.Context, endpoint, code string) (string, error) {
+	if !validEndpoint(endpoint) || strings.HasPrefix(endpoint, "-") {
+		return "", errors.New("enter the IP address and port shown on the phone")
+	}
+	host, _, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return "", errors.New("invalid wireless debugging address")
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.IsPrivate() || addr.Zone() != "" {
+		return "", errors.New("wireless debugging address must be a private LAN IP")
+	}
+	if !validPairingCode(code) {
+		return "", errors.New("pairing code must be six digits")
+	}
+	adb := adbBinary()
+	pairCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(pairCtx, adb, "pair", endpoint, code).CombinedOutput()
+	text := strings.ToLower(string(output))
+	if err != nil || !strings.Contains(text, "success") {
+		return "", errors.New("wireless debugging pairing failed; check the address and code")
+	}
+	deadline := time.Now().Add(12 * time.Second)
+	for {
+		if devices, deviceErr := adbDevices(ctx, adb); deviceErr == nil {
+			for _, device := range devices {
+				if validEndpoint(device) {
+					saveEndpoint(device)
+					return device, nil
+				}
+			}
+		}
+		for _, candidate := range mdnsEndpoints(ctx, adb) {
+			if !connectEndpoint(ctx, adb, candidate) {
+				continue
+			}
+			devices, deviceErr := adbDevices(ctx, adb)
+			if deviceErr != nil {
+				continue
+			}
+			for _, device := range devices {
+				if device == candidate {
+					saveEndpoint(device)
+					return device, nil
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		if !sleepContext(ctx, 500*time.Millisecond) {
+			return "", ctx.Err()
+		}
+	}
+	return "", errors.New("paired, but Wireless debugging did not advertise a connection; keep Wireless debugging open and retry")
 }
 
 func adbRun(ctx context.Context, adbPath, serial string, args ...string) ([]byte, error) {
@@ -564,25 +738,25 @@ func Serve(ctx context.Context, socket, serial, jarPath string) error {
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 
-	server := &Server{ctx: ctx, explicitSerial: serial, adbPath: adbBinary(), jarPath: jar}
+	server := &Server{ctx: ctx, explicitSerial: serial, adbPath: adbBinary(), jarPath: jar, wake: make(chan struct{}, 1)}
 	loopDone := make(chan struct{})
 	go func() {
 		defer close(loopDone)
 		for ctx.Err() == nil {
 			if err := server.ensureHelper(ctx); err != nil {
-				if !sleepContext(ctx, 2*time.Second) {
+				if !server.wait(2 * time.Second) {
 					return
 				}
 				continue
 			}
 			if _, err := server.controlCall(map[string]any{"op": "ping"}); err != nil {
 				server.invalidateControl()
-				if !sleepContext(ctx, time.Second) {
+				if !server.wait(300 * time.Millisecond) {
 					return
 				}
 				continue
 			}
-			if !sleepContext(ctx, 3*time.Second) {
+			if !server.wait(3 * time.Second) {
 				return
 			}
 		}
@@ -627,6 +801,26 @@ func sleepContext(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
+func (s *Server) wait(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+		return false
+	case <-s.wake:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *Server) signalReconnect() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 	reader := bufio.NewReaderSize(conn, 16*1024)
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -657,6 +851,11 @@ func (s *Server) serveConnection(ctx context.Context, conn net.Conn) {
 	}
 	if op == "ping" {
 		writeResponse(conn, map[string]any{"ok": true, "workspace": true, "helper": s.isConnected(), "serial": s.serial})
+		return
+	}
+	if op == "reconnect" {
+		s.signalReconnect()
+		writeResponse(conn, map[string]any{"ok": true, "reconnecting": true, "helper": s.isConnected()})
 		return
 	}
 	response, err := s.callControl(ctx, request)

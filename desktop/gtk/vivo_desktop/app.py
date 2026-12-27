@@ -174,6 +174,9 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.workspace_desktop_window = None
         self.account_logged_in = False
         self.auto_connect_started = False
+        self.disconnect_requested = False
+        self.reconnect_source = None
+        self.reconnect_attempts = 0
         self.login_handle = None
         self.qr_dialog = None
         self.preview_busy = False
@@ -563,7 +566,7 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.account_row.add_suffix(self.account_button)
         connection.add(self.account_row)
         self._refresh_account()
-        advanced = Adw.ExpanderRow(title="Advanced connection", subtitle="Optional phone address override")
+        advanced = Adw.ExpanderRow(title="Advanced connection", subtitle="Optional phone address override; leave empty for same-Wi-Fi discovery or the default gateway on a phone hotspot")
         self.phone_entry = Adw.EntryRow(title="Phone IP override (optional)", text=self.preferences.get("manual_phone", ""))
         advanced.add_row(self.phone_entry)
         connection.add(advanced)
@@ -596,6 +599,14 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.theme_row.connect("notify::selected", self._theme_changed)
         appearance.add(self.theme_row)
         page.add(appearance)
+        adb_group = Adw.PreferencesGroup(title="Wireless ADB",
+            description="Phone mirroring and app windows need ADB. Enable Developer options → Wireless debugging on the phone and pair once; VOkit then reconnects automatically on the same Wi-Fi or phone hotspot.")
+        adb_row = Adw.ActionRow(title="Wireless debugging pairing", subtitle="Pair with the 6-digit code shown on the phone.")
+        adb_button = Gtk.Button(label="Pair…", valign=Gtk.Align.CENTER)
+        adb_button.connect("clicked", lambda *_: self._open_wireless_pair_dialog())
+        adb_row.add_suffix(adb_button)
+        adb_group.add(adb_row)
+        page.add(adb_group)
         pair_group = Adw.PreferencesGroup()
         pair_row = Adw.ActionRow(title="Pair with Office Kit", subtitle="Create a QR, then scan it using your phone.")
         pair_button = Gtk.Button(label="Create pairing QR", valign=Gtk.Align.CENTER)
@@ -1048,7 +1059,7 @@ class OfficeWindow(Adw.ApplicationWindow):
                 self.nav_buttons["files"].set_tooltip_text(device_name)
                 self.nav_buttons["files"].update_property([Gtk.AccessibleProperty.LABEL], [device_name])
                 self.search.set_placeholder_text(f"Search {device_name}’s loaded files")
-                self.external_session = not self.owned
+                self.external_session = bool(result.get("connected")) and not self.owned
                 if self.connected:
                     self.connection_status.set_text("Connected · Your phone is ready" if result.get("receive_ready")
                         else "Connected · Reconnect to enable incoming files")
@@ -1102,10 +1113,28 @@ class OfficeWindow(Adw.ApplicationWindow):
 
     def _connection_action(self):
         if self.owned:
+            self.disconnect_requested = True
+            self._cancel_reconnect()
             self.backend.disconnect()
             self.connection_status.set_text("Disconnecting…")
         else:
+            self.disconnect_requested = False
+            self._cancel_reconnect()
+            self.reconnect_attempts = 0
             self._start_pair(account=self.account_logged_in)
+
+    def _cancel_reconnect(self):
+        if self.reconnect_source is not None:
+            GLib.source_remove(self.reconnect_source)
+            self.reconnect_source = None
+
+    def _reconnect_account(self):
+        self.reconnect_source = None
+        if (self.shutting_down or self.disconnect_requested or not self.account_logged_in
+                or self.owned or self.connected or self.external_session):
+            return False
+        self._start_pair(account=True)
+        return False
 
     def _region(self):
         return "china" if getattr(self, "region_row", None) and self.region_row.get_selected() == 1 else "overseas"
@@ -1114,6 +1143,8 @@ class OfficeWindow(Adw.ApplicationWindow):
         if self.owned or self.external_session:
             self.connection_status.set_text("Use the existing connection, or disconnect its owner before pairing again.")
             return
+        self.disconnect_requested = False
+        self._cancel_reconnect()
         phone = self.phone_entry.get_text().strip()
         if phone:
             try:
@@ -1167,11 +1198,13 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.connection_status.set_text("Scan the QR, then approve the connection on your phone")
         elif stage == "control_connected":
             self.event_connected = True
+            self.reconnect_attempts = 0
             self._navigate("files")
             if self.qr_dialog:
                 self.qr_dialog.close()
                 self.qr_dialog = None
             self._poll_status()
+            self._workspace_reconnected()
         elif stage == "control_disconnected":
             self.event_connected = False
             self._poll_status()
@@ -1192,6 +1225,19 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.qr_dialog = None
         self._poll_status()
         self._update_controls()
+        if (self.account_logged_in and not self.disconnect_requested and not self.shutting_down
+                and not self.external_session and self.reconnect_source is None):
+            delay = min(10, 2 + self.reconnect_attempts * 2)
+            self.reconnect_attempts += 1
+            self.connection_status.set_text("Waiting for your phone…")
+            self.reconnect_source = GLib.timeout_add_seconds(delay, self._reconnect_account)
+
+    def _workspace_reconnected(self):
+        if hasattr(self.app, "reconnect_workspace"):
+            self.app.reconnect_workspace()
+        for window in (self.workspace_mirror_window, self.workspace_desktop_window, self.workspace_window):
+            if window is not None and hasattr(window, "retry_now"):
+                window.retry_now()
 
     def _choose_receive_folder(self):
         dialog = Gtk.FileDialog(title="Choose receive folder")
@@ -1251,6 +1297,8 @@ class OfficeWindow(Adw.ApplicationWindow):
     def _refresh_account(self):
         def completed(value, error):
             self.account_logged_in = bool(not error and value and value.get("logged_in"))
+            if not self.account_logged_in:
+                self._cancel_reconnect()
             self.account_button.set_label("Sign out" if self.account_logged_in else "Sign in")
             self.account_row.set_subtitle("Signed in. Use the same vivo account on your phone." if self.account_logged_in
                 else "Sign in to the same account as your phone to connect on this network.")
@@ -1326,6 +1374,54 @@ class OfficeWindow(Adw.ApplicationWindow):
         except (ImportError, GLib.Error, RuntimeError):
             self.receipt.set_text("Desktop mode is unavailable. Check the ADB connection and retry.")
 
+    def _open_wireless_pair_dialog(self):
+        dialog = Adw.Dialog(title="Pair Wireless debugging", content_width=480)
+        content = box(True, 12)
+        for method in (content.set_margin_top, content.set_margin_bottom,
+                       content.set_margin_start, content.set_margin_end):
+            method(24)
+        content.append(label("On the phone: Settings → Developer options → Wireless debugging → Pair device with pairing code.", "muted small", wrap=True))
+        endpoint = Gtk.Entry(placeholder_text="IP address and port, for example 192.168.1.8:37021")
+        code = Gtk.Entry(placeholder_text="6-digit pairing code", max_length=6)
+        content.append(endpoint)
+        content.append(code)
+        status = label("VOkit discovers and saves the wireless ADB connection after pairing, then reconnects automatically.", "muted small", wrap=True)
+        content.append(status)
+        actions = box(spacing=8)
+        actions.set_halign(Gtk.Align.END)
+        close = Gtk.Button(label="Close")
+        close.connect("clicked", lambda *_: dialog.close())
+        pair = Gtk.Button(label="Pair")
+        pair.add_css_class("suggested-action")
+        actions.append(close)
+        actions.append(pair)
+        content.append(actions)
+        dialog.set_child(content)
+
+        def completed(value, error):
+            pair.set_sensitive(True)
+            if error or not isinstance(value, dict) or not value.get("paired"):
+                status.set_text(error or "Wireless debugging pairing failed.")
+                return
+            pair.set_label("Paired")
+            status.set_text(f"Paired {value.get('endpoint', 'phone')}. Mirroring will reconnect automatically.")
+            self._workspace_reconnected()
+
+        def submit(*_):
+            address = endpoint.get_text().strip()
+            pairing_code = code.get_text().strip()
+            if not address or len(pairing_code) != 6 or not pairing_code.isdigit():
+                status.set_text("Enter the IP address and port plus the six-digit code shown on the phone.")
+                return
+            pair.set_sensitive(False)
+            status.set_text("Pairing…")
+            self.backend.call(["workspace", "pair", "--endpoint", address, "--code", pairing_code], completed)
+
+        pair.connect("clicked", submit)
+        code.connect("activate", submit)
+        endpoint.connect("activate", submit)
+        dialog.present(self)
+
     def _open_workspace(self):
         try:
             from .workspace import WorkspaceWindow
@@ -1359,6 +1455,7 @@ class OfficeWindow(Adw.ApplicationWindow):
         if self.poll_source:
             GLib.source_remove(self.poll_source)
             self.poll_source = None
+        self._cancel_reconnect()
         self.thumbnail_pending.clear()
         self.decoder.shutdown(wait=False, cancel_futures=True)
         if self.media_panel:
@@ -1470,10 +1567,22 @@ class OfficeApplication(Adw.Application):
 
     def ensure_workspace(self):
         with self._workspace_lock:
+            if self._workspace is not None and not self._workspace.alive():
+                try:
+                    self._workspace.close()
+                except (OSError, RuntimeError):
+                    pass
+                self._workspace = None
             if self._workspace is None:
                 from .workspace import WorkspaceService
                 self._workspace = WorkspaceService(self.backend.cli_path, self.backend.workspace_socket)
             return self._workspace
+
+    def reconnect_workspace(self):
+        with self._workspace_lock:
+            service = self._workspace
+        if service is not None and service.alive():
+            threading.Thread(target=service.reconnect_adb, daemon=True, name="vokit-workspace-reconnect").start()
 
     def close_workspace(self):
         with self._workspace_lock:
@@ -1601,6 +1710,7 @@ class _TestBackend:
         self.calls = []
         self.cli_path = "unused-test-backend"
         self.native_socket = self.media_socket = "unused-test-socket"
+        self.workspace_socket = "unused-test-workspace-socket"
 
     def pairing_dir(self):
         return Path("/tmp/vokit-test-pairing")

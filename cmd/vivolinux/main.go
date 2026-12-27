@@ -41,6 +41,7 @@ Usage:
   vivolinux camera --serial SERIAL
   vivolinux daemon [--socket PATH]
   vivolinux workspace serve [--socket PATH] [--serial SERIAL] [--jar PATH]
+  vivolinux workspace pair --endpoint HOST:PORT --code CODE
   vivolinux status [--socket PATH]
 
 Flags must precede positional arguments. Doctor and device lists emit JSON.

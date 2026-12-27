@@ -56,6 +56,15 @@ class WorkspaceService:
                 time.sleep(0.2)
         raise RuntimeError(str(last_error) if last_error else 'Workspace helper did not start.')
 
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def reconnect_adb(self):
+        try:
+            self.call({'op': 'reconnect'}, timeout=3.0)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
     def call(self, request, timeout=15.0):
         data = json.dumps(request, separators=(',', ':')).encode() + b'\n'
         sock = socket.socket(socket.AF_UNIX)
@@ -308,6 +317,10 @@ class WorkspaceAppWindow(Adw.Window):
         self.display_id = None
         self.decoder = None
         self.session = None
+        self.creating = False
+        self.retry_source = None
+        self.stream_generation = 0
+        self.live = False
         self.audio_acquired = False
         self.display_size = (900, 700)
         self.requested_alloc = None
@@ -393,45 +406,76 @@ class WorkspaceAppWindow(Adw.Window):
             pass
 
     def _begin(self):
-        if self.closed:
+        if self.closed or self.destroying or self.creating:
             return False
+        if self.retry_source is not None:
+            GLib.source_remove(self.retry_source)
+            self.retry_source = None
+        self.creating = True
+        self._set_status('Connecting to phone…' if self.mode == 'mirror' else 'Starting app…')
+        if self.mode == 'mirror':
+            request = {
+                'op': 'create', 'kind': 'mirror',
+                'source_display_id': 0,
+                'width': self.geom[0], 'height': self.geom[1],
+                'dpi': 240, 'fps': 60, 'refresh': 60,
+                'name': 'vokit-mirror',
+            }
+        elif self.mode == 'desktop':
+            request = {
+                'op': 'create', 'kind': 'desktop',
+                'width': self.geom[0], 'height': self.geom[1],
+                'dpi': 240, 'fps': 60, 'refresh': 120,
+                'name': 'vokit-desktop',
+            }
+        else:
+            request = {
+                'op': 'create', 'kind': 'app',
+                'package': self.app_info.get('package', ''),
+                'activity': self.app_info.get('activity', ''),
+                'width': self.geom[0], 'height': self.geom[1],
+                'dpi': 240, 'fps': 120, 'refresh': 120,
+                'name': 'vokit-app',
+            }
+
         def work():
             try:
-                service = self.service or self.get_application().ensure_workspace()
-                self.service = service
-                if self.mode == 'mirror':
-                    request = {
-                        'op': 'create', 'kind': 'mirror',
-                        'source_display_id': 0,
-                        'width': self.geom[0], 'height': self.geom[1],
-                        'dpi': 240, 'fps': 60, 'refresh': 60,
-                        'name': 'vokit-mirror',
-                    }
-                elif self.mode == 'desktop':
-                    request = {
-                        'op': 'create', 'kind': 'desktop',
-                        'width': self.geom[0], 'height': self.geom[1],
-                        'dpi': 240, 'fps': 60, 'refresh': 120,
-                        'name': 'vokit-desktop',
-                    }
+                application = self.get_application()
+                if hasattr(application, 'ensure_workspace'):
+                    service = application.ensure_workspace()
                 else:
-                    request = {
-                        'op': 'create', 'kind': 'app',
-                        'package': self.app_info.get('package', ''),
-                        'activity': self.app_info.get('activity', ''),
-                        'width': self.geom[0], 'height': self.geom[1],
-                        'dpi': 240, 'fps': 120, 'refresh': 120,
-                        'name': 'vokit-app',
-                    }
+                    service = self.service
+                if service is None:
+                    raise RuntimeError('Workspace helper is unavailable.')
+                self.service = service
                 response = service.call(request, timeout=20.0)
             except (OSError, ValueError, RuntimeError) as error:
-                GLib.idle_add(self._set_status, str(error), True)
+                GLib.idle_add(self._begin_failed, str(error))
                 return
             GLib.idle_add(self._created, response)
         threading.Thread(target=work, daemon=True, name='vokit-workspace-create').start()
         return False
 
+    def _schedule_retry(self, delay=2.0):
+        if self.closed or self.destroying or self.retry_source is not None:
+            return
+        def retry():
+            self.retry_source = None
+            if not self.closed and not self.destroying:
+                self._begin()
+            return False
+        self.retry_source = GLib.timeout_add(max(1, int(delay * 1000)), retry)
+
+    def _begin_failed(self, error):
+        self.creating = False
+        if self.closed:
+            return False
+        self._set_status(error + ' Retrying when the phone is available…', True)
+        self._schedule_retry()
+        return False
+
     def _created(self, response):
+        self.creating = False
         if self.closed:
             try:
                 self.service.call({'op': 'destroy', 'displayId': response['display_id']}, timeout=5.0)
@@ -443,16 +487,33 @@ class WorkspaceAppWindow(Adw.Window):
         self.requested_alloc = self.display_size
         if self.desktop_apps_button is not None:
             self.desktop_apps_button.set_sensitive(True)
-        if hasattr(self.service, 'acquire_audio'):
+        if hasattr(self.service, 'acquire_audio') and not self.audio_acquired:
             self.service.acquire_audio()
             self.audio_acquired = True
+        self.live = False
+        self.stream_generation += 1
+        generation = self.stream_generation
         self._set_status('Connecting video…')
         self.session = WorkspaceStream(
             self.service.socket_path, self.display_id, self.decoder,
-            lambda: GLib.idle_add(self._stream_live), self._stream_error,
+            lambda: GLib.idle_add(self._stream_live, generation),
+            lambda text: GLib.idle_add(self._stream_error, generation, text),
         )
         self.session.start()
         return False
+
+    def retry_now(self):
+        if self.closed or self.destroying or self.creating:
+            return
+        if self.session is not None and not self.session.closed.is_set():
+            return
+        if self.session is not None:
+            self._stream_error(self.stream_generation, 'Workspace video disconnected.')
+            return
+        if self.retry_source is not None:
+            GLib.source_remove(self.retry_source)
+            self.retry_source = None
+        self._begin()
 
     def _show_desktop_apps(self):
         if self.display_id is None:
@@ -558,12 +619,36 @@ class WorkspaceAppWindow(Adw.Window):
         threading.Thread(target=load_apps, daemon=True, name='vokit-desktop-apps').start()
         dialog.present(self)
 
-    def _stream_error(self, text):
-        self._set_status(text, True)
+    def _stream_error(self, generation, text):
+        if self.closed or generation != self.stream_generation:
+            return False
+        self.live = False
+        session, self.session = self.session, None
+        if session is not None:
+            session.stop()
+        display_id, self.display_id = self.display_id, None
+        if display_id is not None:
+            service = self.service
+            def destroy():
+                try:
+                    service.call({'op': 'destroy', 'displayId': display_id}, timeout=5.0)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            threading.Thread(target=destroy, daemon=True, name='vokit-workspace-destroy').start()
+        if self.audio_acquired and hasattr(self.service, 'release_audio'):
+            self.service.release_audio()
+            self.audio_acquired = False
+        self._set_status('Reconnecting to phone…' if not text else f'{text} Retrying…', True)
+        self._schedule_retry()
+        return False
 
-    def _stream_live(self):
+    def _stream_live(self, generation):
+        if self.closed or generation != self.stream_generation:
+            return False
+        self.live = True
         self._set_status('')
         self.picture.grab_focus()
+        return False
 
     def _size_scale(self):
         surface = self.get_surface()
@@ -743,6 +828,11 @@ class WorkspaceAppWindow(Adw.Window):
         if self._size_timer:
             GLib.source_remove(self._size_timer)
             self._size_timer = None
+        if self.retry_source is not None:
+            GLib.source_remove(self.retry_source)
+            self.retry_source = None
+        self.stream_generation += 1
+        self.creating = False
         self.closed = True
         if self.session:
             self.session.stop()
@@ -870,6 +960,15 @@ class WorkspaceWindow(Adw.Window):
         self.retry_source = None
         self._begin()
         return False
+
+    def retry_now(self):
+        if self.closed or self.loaded:
+            return
+        if self.retry_source is not None:
+            GLib.source_remove(self.retry_source)
+            self.retry_source = None
+        if not self.loading:
+            self._begin()
 
     def _loaded(self, apps):
         self.loading = False
